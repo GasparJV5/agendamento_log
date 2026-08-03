@@ -1,0 +1,59 @@
+# Ambiente virtual Python
+.venv/
+venv/
+env/
+
+# Cache e arquivos compilados
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Banco local
+database.db
+database.db-journal
+database.db-wal
+database.db-shm
+database_backup*.db
+*.sqlite
+*.sqlite3
+
+# Anexos enviados pelos usuários
+uploads/*
+!uploads/.gitkeep
+
+# Backups locais
+uploads_backup*/
+backup/
+backups/
+
+# Segredos e configurações locais
+.env
+.env.*
+!.env.example
+secrets.json
+
+# Configurações locais do VS Code
+.vscode/
+*.code-workspace
+
+# Logs
+*.log
+logs/
+
+# Arquivos temporários
+*.tmp
+*.temp
+~$*
+.DS_Store
+Thumbs.db
+
+# Cobertura e testes
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Distribuição Python
+build/
+dist/
+*.egg-info/
+``
