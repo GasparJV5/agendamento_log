@@ -4,21 +4,39 @@ import csv
 import io
 import json
 import os
+import re
 import sqlite3
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request, send_from_directory
+from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE = BASE_DIR / "database.db"
 UPLOAD_FOLDER = BASE_DIR / "uploads"
+
 ALLOWED_XML = {"xml"}
 ALLOWED_OC = {"pdf", "xml", "xlsx", "xls", "doc", "docx"}
-WEEKDAYS_PT = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
+
+WEEKDAYS_PT = [
+    "Segunda-feira",
+    "Terça-feira",
+    "Quarta-feira",
+    "Quinta-feira",
+    "Sexta-feira",
+    "Sábado",
+    "Domingo",
+]
+
+DAILY_TARGET = 100
+DAILY_LIMIT = 120
+DEFAULT_START_TIME = "08:00"
+DEFAULT_END_TIME = "09:00"
 
 app = Flask(__name__)
 app.config.update(
@@ -26,17 +44,54 @@ app.config.update(
     MAX_CONTENT_LENGTH=32 * 1024 * 1024,
     SECRET_KEY=os.environ.get("SECRET_KEY", "troque-esta-chave-em-producao"),
 )
+
 UPLOAD_FOLDER.mkdir(exist_ok=True)
 
 
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def add_column_if_missing(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    definition: str,
+) -> None:
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def init_db() -> None:
     with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fornecedores (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cnpj TEXT NOT NULL UNIQUE,
+                razao_social TEXT NOT NULL,
+                nome_fantasia TEXT,
+                criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                ultimo_agendamento_em TEXT
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS fornecedor_historico (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fornecedor_id INTEGER NOT NULL,
+                campo TEXT NOT NULL,
+                valor_anterior TEXT,
+                valor_novo TEXT,
+                alterado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (fornecedor_id) REFERENCES fornecedores(id)
+            )
+        """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS agendamentos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,18 +108,58 @@ def init_db() -> None:
                 criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(agendamentos)")}
+
         migrations = {
             "tipo_agendamento": "TEXT NOT NULL DEFAULT 'notas'",
             "notas_json": "TEXT NOT NULL DEFAULT '[]'",
             "xml_arquivos_json": "TEXT NOT NULL DEFAULT '[]'",
             "oc_arquivos_json": "TEXT NOT NULL DEFAULT '[]'",
+            "fornecedor_id": "INTEGER",
+            "fornecedor_cnpj": "TEXT",
+            "status": "TEXT NOT NULL DEFAULT 'agendado'",
+            "hora_agendada": "TEXT",
+            "horario_inicio": "TEXT",
+            "horario_fim": "TEXT",
+            "atualizado_em": "TEXT",
         }
+
         for column, definition in migrations.items():
-            if column not in columns:
-                conn.execute(f"ALTER TABLE agendamentos ADD COLUMN {column} {definition}")
+            add_column_if_missing(conn, "agendamentos", column, definition)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notas_fiscais (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agendamento_id INTEGER NOT NULL,
+                fornecedor_id INTEGER,
+                fornecedor_cnpj TEXT,
+                numero_nota TEXT NOT NULL,
+                serie TEXT,
+                chave_acesso TEXT,
+                volumes INTEGER NOT NULL DEFAULT 0,
+                ordem_compra TEXT,
+                tem_oc INTEGER NOT NULL DEFAULT 0,
+                xml_nome TEXT,
+                xml_path TEXT,
+                criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (agendamento_id) REFERENCES agendamentos(id) ON DELETE CASCADE,
+                FOREIGN KEY (fornecedor_id) REFERENCES fornecedores(id)
+            )
+        """)
+
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fornecedor_cnpj ON fornecedores(cnpj)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ag_data ON agendamentos(data_agendada)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ag_fornecedor ON agendamentos(fornecedor)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ag_fornecedor_id ON agendamentos(fornecedor_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ag_fornecedor_cnpj ON agendamentos(fornecedor_cnpj)")
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_nf_chave
+            ON notas_fiscais(chave_acesso)
+            WHERE chave_acesso IS NOT NULL AND chave_acesso <> ''
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_nf_fornecedor_numero
+            ON notas_fiscais(fornecedor_id, numero_nota, serie)
+        """)
 
 
 def parse_date(value: str) -> date:
@@ -74,9 +169,55 @@ def parse_date(value: str) -> date:
         raise ValueError("Informe uma data válida.") from exc
 
 
+def normalize_time(value: str | None) -> str | None:
+    value = (value or "").strip()
+    if not value:
+        return None
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).strftime("%H:%M")
+        except ValueError:
+            pass
+    raise ValueError("Informe uma hora válida no formato HH:MM.")
+
+
+def resolve_schedule_time() -> tuple[str | None, str | None, str | None]:
+    hora = normalize_time(request.form.get("hora_agendada"))
+    inicio = normalize_time(request.form.get("horario_inicio"))
+    fim = normalize_time(request.form.get("horario_fim"))
+
+    if hora and not inicio:
+        inicio = hora
+    if inicio and not hora:
+        hora = inicio
+    if inicio and not fim:
+        try:
+            start_dt = datetime.strptime(inicio, "%H:%M")
+            fim = (start_dt + timedelta(hours=1)).strftime("%H:%M")
+        except ValueError:
+            fim = DEFAULT_END_TIME
+    return hora, inicio, fim
+
+
+def month_bounds(reference: date) -> tuple[date, date]:
+    start = reference.replace(day=1)
+    if start.month == 12:
+        end = date(start.year + 1, 1, 1)
+    else:
+        end = date(start.year, start.month + 1, 1)
+    return start, end
+
+
 def week_bounds(day: date) -> tuple[date, date]:
     monday = day - timedelta(days=day.weekday())
     return monday, monday + timedelta(days=6)
+
+
+def next_business_day(day: date) -> date:
+    candidate = day + timedelta(days=1)
+    while candidate.weekday() > 4:
+        candidate += timedelta(days=1)
+    return candidate
 
 
 def json_list(value: Any) -> list:
@@ -87,52 +228,212 @@ def json_list(value: Any) -> list:
         return []
 
 
-def notes_from_row(row: sqlite3.Row) -> list[dict[str, Any]]:
-    notes = json_list(row["notas_json"] if "notas_json" in row.keys() else "[]")
-    result = []
-    for note in notes:
-        if not isinstance(note, dict):
-            continue
-        number = str(note.get("numero_nota", "")).strip()
+def normalize_cnpj(value: str) -> str:
+    digits = re.sub(r"\D", "", value or "")
+    if len(digits) != 14:
+        raise ValueError("O CNPJ identificado no XML é inválido.")
+    return digits
+
+
+def format_cnpj(cnpj: str | None) -> str:
+    digits = re.sub(r"\D", "", cnpj or "")
+    if len(digits) != 14:
+        return cnpj or ""
+    return f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
+
+
+def local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def first_text(element: ET.Element | None, names: set[str]) -> str | None:
+    if element is None:
+        return None
+    for child in element.iter():
+        if local_name(child.tag) in names:
+            value = (child.text or "").strip()
+            if value:
+                return value
+    return None
+
+
+def texts_by_name(element: ET.Element | None, names: set[str]) -> list[str]:
+    if element is None:
+        return []
+    values: list[str] = []
+    for child in element.iter():
+        if local_name(child.tag) in names:
+            value = (child.text or "").strip()
+            if value and value not in values:
+                values.append(value)
+    return values
+
+
+def parse_nfe_xml(storage: FileStorage) -> dict[str, Any]:
+    storage.stream.seek(0)
+    content = storage.stream.read()
+    storage.stream.seek(0)
+
+    if not content:
+        raise ValueError(f"O XML {storage.filename} está vazio.")
+
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise ValueError(f"O arquivo {storage.filename} não contém um XML válido.") from exc
+
+    inf_nfe = next((node for node in root.iter() if local_name(node.tag) == "infNFe"), None)
+    if inf_nfe is None:
+        raise ValueError(f"O arquivo {storage.filename} não contém uma NF-e válida.")
+
+    emit = next((node for node in inf_nfe.iter() if local_name(node.tag) == "emit"), None)
+    ide = next((node for node in inf_nfe.iter() if local_name(node.tag) == "ide"), None)
+    transp = next((node for node in inf_nfe.iter() if local_name(node.tag) == "transp"), None)
+
+    if emit is None or ide is None:
+        raise ValueError(f"Não foi possível identificar emitente e nota em {storage.filename}.")
+
+    cnpj = normalize_cnpj(first_text(emit, {"CNPJ"}) or "")
+    corporate_name = first_text(emit, {"xNome"}) or ""
+    trade_name = first_text(emit, {"xFant"})
+    number = first_text(ide, {"nNF"})
+    series = first_text(ide, {"serie"})
+
+    if not corporate_name:
+        raise ValueError(f"O XML {storage.filename} não possui razão social do emitente.")
+    if not number:
+        raise ValueError(f"O número da NF-e não foi encontrado em {storage.filename}.")
+
+    access_key = (inf_nfe.attrib.get("Id") or "").replace("NFe", "")
+    access_key = re.sub(r"\D", "", access_key)
+    if len(access_key) != 44:
+        access_key = re.sub(r"\D", "", first_text(root, {"chNFe"}) or "")
+    if len(access_key) != 44:
+        access_key = ""
+
+    volumes = 0
+    for value in texts_by_name(transp, {"qVol"}):
         try:
-            volumes = max(0, int(note.get("volumes", 0)))
-        except (TypeError, ValueError):
-            volumes = 0
-        if number:
-            result.append({"numero_nota": number, "volumes": volumes})
-    if result:
-        return result
-    old_number = row["numero_nota"] if "numero_nota" in row.keys() else ""
-    if old_number and old_number != "N/A":
-        return [{"numero_nota": old_number, "volumes": int(row["volumes"] or 0)}]
-    return []
+            volumes += max(0, int(float(value.replace(",", "."))))
+        except ValueError:
+            continue
+
+    purchase_orders = texts_by_name(inf_nfe, {"xPed", "nItemPed"})
+    extra_text = " ".join(texts_by_name(inf_nfe, {"infAdProd", "infCpl"}))
+    for match in re.findall(r"\b(?:OC|PEDIDO|PED)\s*[:#-]?\s*([A-Z0-9.-]+)", extra_text, flags=re.IGNORECASE):
+        if match not in purchase_orders:
+            purchase_orders.append(match)
+
+    return {
+        "arquivo": storage.filename,
+        "cnpj": cnpj,
+        "cnpj_formatado": format_cnpj(cnpj),
+        "razao_social": corporate_name.strip(),
+        "nome_fantasia": (trade_name or "").strip() or None,
+        "numero_nota": str(number).strip(),
+        "serie": (series or "").strip() or None,
+        "chave_acesso": access_key or None,
+        "volumes": volumes,
+        "ordens_compra": purchase_orders,
+        "ordem_compra": " | ".join(purchase_orders),
+        "tem_oc": bool(purchase_orders),
+    }
 
 
-def files_from_row(row: sqlite3.Row, kind: str) -> list[dict[str, str]]:
-    column = f"{kind}_arquivos_json"
-    files = json_list(row[column] if column in row.keys() else "[]")
-    valid = [f for f in files if isinstance(f, dict) and f.get("nome") and f.get("path")]
-    if valid:
-        return valid
-    old_name = row[f"{kind}_nome"] if f"{kind}_nome" in row.keys() else None
-    old_path = row[f"{kind}_path"] if f"{kind}_path" in row.keys() else None
-    return [{"nome": old_name, "path": old_path}] if old_name and old_path else []
-
-
-def save_uploads(files: list, kind: str, scheduled: date) -> list[dict[str, str]]:
-    allowed = ALLOWED_XML if kind == "xml" else ALLOWED_OC
-    relative_dir = Path(str(scheduled.year)) / f"{scheduled.month:02d}"
-    target_dir = UPLOAD_FOLDER / relative_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
-    saved = []
+def parse_xml_files(files: list[FileStorage]) -> list[dict[str, Any]]:
+    parsed: list[dict[str, Any]] = []
     for storage in files:
         if not storage or not storage.filename:
             continue
         original = secure_filename(storage.filename)
-        if "." not in original or original.rsplit(".", 1)[1].lower() not in allowed:
+        extension = original.rsplit(".", 1)[-1].lower() if "." in original else ""
+        if extension not in ALLOWED_XML:
+            raise ValueError(f"Formato inválido em XML: {storage.filename}")
+        parsed.append(parse_nfe_xml(storage))
+    return parsed
+
+
+def group_parsed_xmls(parsed_xmls: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    groups: dict[str, dict[str, Any]] = {}
+    for parsed in parsed_xmls:
+        cnpj = parsed["cnpj"]
+        if cnpj not in groups:
+            groups[cnpj] = {
+                "cnpj": cnpj,
+                "cnpj_formatado": format_cnpj(cnpj),
+                "razao_social": parsed["razao_social"],
+                "nome_fantasia": parsed["nome_fantasia"],
+                "notas": [],
+                "total_volumes": 0,
+                "xml_sem_oc": [],
+            }
+        groups[cnpj]["notas"].append(parsed)
+        groups[cnpj]["total_volumes"] += int(parsed["volumes"] or 0)
+        if not parsed["tem_oc"]:
+            groups[cnpj]["xml_sem_oc"].append(parsed["arquivo"])
+    return groups
+
+
+def upsert_supplier(conn: sqlite3.Connection, cnpj: str, corporate_name: str, trade_name: str | None = None) -> int:
+    normalized_cnpj = normalize_cnpj(cnpj)
+    corporate_name = (corporate_name or "").strip()
+    trade_name = (trade_name or "").strip() or None
+    if not corporate_name:
+        raise ValueError("O XML não contém a razão social do fornecedor.")
+
+    existing = conn.execute("SELECT * FROM fornecedores WHERE cnpj = ?", (normalized_cnpj,)).fetchone()
+    now = datetime.now().isoformat(timespec="seconds")
+
+    if existing:
+        if existing["razao_social"] != corporate_name:
+            conn.execute(
+                """
+                INSERT INTO fornecedor_historico (fornecedor_id, campo, valor_anterior, valor_novo)
+                VALUES (?, ?, ?, ?)
+                """,
+                (existing["id"], "razao_social", existing["razao_social"], corporate_name),
+            )
+        conn.execute(
+            """
+            UPDATE fornecedores
+               SET razao_social = ?,
+                   nome_fantasia = COALESCE(?, nome_fantasia),
+                   atualizado_em = ?,
+                   ultimo_agendamento_em = ?
+             WHERE id = ?
+            """,
+            (corporate_name, trade_name, now, now, existing["id"]),
+        )
+        return int(existing["id"])
+
+    cursor = conn.execute(
+        """
+        INSERT INTO fornecedores (cnpj, razao_social, nome_fantasia, atualizado_em, ultimo_agendamento_em)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (normalized_cnpj, corporate_name, trade_name, now, now),
+    )
+    return int(cursor.lastrowid)
+
+
+def save_uploads(files: list[FileStorage], kind: str, scheduled: date) -> list[dict[str, str]]:
+    allowed = ALLOWED_XML if kind == "xml" else ALLOWED_OC
+    relative_dir = Path(str(scheduled.year)) / f"{scheduled.month:02d}"
+    target_dir = UPLOAD_FOLDER / relative_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[dict[str, str]] = []
+
+    for storage in files:
+        if not storage or not storage.filename:
+            continue
+        original = secure_filename(storage.filename)
+        if "." not in original:
             raise ValueError(f"Formato inválido em {kind.upper()}: {storage.filename}")
         extension = original.rsplit(".", 1)[1].lower()
+        if extension not in allowed:
+            raise ValueError(f"Formato inválido em {kind.upper()}: {storage.filename}")
         relative_path = relative_dir / f"{kind}_{uuid.uuid4().hex}.{extension}"
+        storage.stream.seek(0)
         storage.save(UPLOAD_FOLDER / relative_path)
         saved.append({"nome": original, "path": str(relative_path).replace("\\", "/")})
     return saved
@@ -150,61 +451,278 @@ def query_appointments(start: str = "", end: str = "", supplier: str = "") -> li
     if supplier:
         query += " AND fornecedor LIKE ?"
         params.append(f"%{supplier}%")
-    query += " ORDER BY data_agendada, fornecedor, id"
+    query += " ORDER BY data_agendada, COALESCE(hora_agendada, horario_inicio, '23:59'), fornecedor, id"
     with get_db() as conn:
         return conn.execute(query, params).fetchall()
+
+
+def files_from_row(row: sqlite3.Row, kind: str) -> list[dict[str, str]]:
+    column = f"{kind}_arquivos_json"
+    files = json_list(row[column] if column in row.keys() else "[]")
+    valid = [file for file in files if isinstance(file, dict) and file.get("nome") and file.get("path")]
+    if valid:
+        return valid
+    old_name = row[f"{kind}_nome"] if f"{kind}_nome" in row.keys() else None
+    old_path = row[f"{kind}_path"] if f"{kind}_path" in row.keys() else None
+    return [{"nome": old_name, "path": old_path}] if old_name and old_path else []
+
+
+def notes_from_db(appointment_id: int) -> list[dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM notas_fiscais WHERE agendamento_id = ? ORDER BY id", (appointment_id,)).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "numero_nota": row["numero_nota"],
+            "serie": row["serie"],
+            "chave_acesso": row["chave_acesso"],
+            "volumes": int(row["volumes"] or 0),
+            "ordem_compra": row["ordem_compra"],
+            "tem_oc": bool(row["tem_oc"]),
+            "xml_nome": row["xml_nome"],
+            "xml_path": row["xml_path"],
+        }
+        for row in rows
+    ]
+
+
+def notes_from_row(row: sqlite3.Row) -> list[dict[str, Any]]:
+    db_notes = notes_from_db(int(row["id"]))
+    if db_notes:
+        return db_notes
+
+    notes = json_list(row["notas_json"] if "notas_json" in row.keys() else "[]")
+    result: list[dict[str, Any]] = []
+    for note in notes:
+        if not isinstance(note, dict):
+            continue
+        number = str(note.get("numero_nota", "")).strip()
+        try:
+            volumes = max(0, int(note.get("volumes", 0)))
+        except (TypeError, ValueError):
+            volumes = 0
+        if number:
+            result.append({
+                "numero_nota": number,
+                "serie": note.get("serie"),
+                "chave_acesso": note.get("chave_acesso"),
+                "volumes": volumes,
+                "ordem_compra": note.get("ordem_compra"),
+                "tem_oc": bool(note.get("ordem_compra")),
+            })
+    if result:
+        return result
+
+    old_number = row["numero_nota"] if "numero_nota" in row.keys() else ""
+    if old_number and old_number != "N/A":
+        return [{
+            "numero_nota": old_number,
+            "serie": None,
+            "chave_acesso": None,
+            "volumes": int(row["volumes"] or 0),
+            "ordem_compra": None,
+            "tem_oc": False,
+        }]
+    return []
 
 
 def daily_loads(target: date) -> list[dict[str, Any]]:
     monday, _ = week_bounds(target)
     friday = monday + timedelta(days=4)
     with get_db() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             SELECT data_agendada,
-                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN quantidade_notas ELSE 0 END), 0) notas,
-                   COUNT(*) agendamentos
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COUNT(*) AS agendamentos
             FROM agendamentos
             WHERE data_agendada BETWEEN ? AND ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
             GROUP BY data_agendada
-        """, (monday.isoformat(), friday.isoformat())).fetchall()
+            """,
+            (monday.isoformat(), friday.isoformat()),
+        ).fetchall()
     by_date = {row["data_agendada"]: dict(row) for row in rows}
-    return [
-        {
-            "data": (monday + timedelta(days=i)).isoformat(),
+    result: list[dict[str, Any]] = []
+    for i in range(5):
+        current = monday + timedelta(days=i)
+        data_key = current.isoformat()
+        stored = by_date.get(data_key, {})
+        result.append({
+            "data": data_key,
             "dia": WEEKDAYS_PT[i],
-            "notas": int(by_date.get((monday + timedelta(days=i)).isoformat(), {}).get("notas", 0) or 0),
-            "agendamentos": int(by_date.get((monday + timedelta(days=i)).isoformat(), {}).get("agendamentos", 0) or 0),
-        }
-        for i in range(5)
-    ]
+            "notas": int(stored.get("notas", 0) or 0),
+            "agendamentos": int(stored.get("agendamentos", 0) or 0),
+        })
+    return result
+
+
+def available_workdays(target: date) -> list[dict[str, Any]]:
+    today = date.today()
+    start = max(target, today)
+    monday, _ = week_bounds(start)
+    friday = monday + timedelta(days=4)
+    loads = daily_loads(start)
+    valid = [item for item in loads if start <= parse_date(item["data"]) <= friday]
+    if valid:
+        return valid
+    return daily_loads(monday + timedelta(days=7))
 
 
 def equalization(target: date, incoming: int) -> dict[str, Any]:
-    loads = daily_loads(target)
-    selected = next((x for x in loads if x["data"] == target.isoformat()), None)
-    best = min(loads, key=lambda x: (x["notas"], x["data"]))
+    today = date.today()
+    incoming = max(1, int(incoming or 1))
+
+    if target < today:
+        valid = available_workdays(today)
+        best = min(valid, key=lambda item: (item["notas"], item["data"]))
+        return {
+            "nivel": "bloqueio",
+            "pode_salvar": False,
+            "mensagem": f"A data informada já passou. A próxima data sugerida é {best['dia']}.",
+            "sugestao_data": best["data"],
+        }
+
     if target.weekday() > 4:
-        return {"nivel": "alerta", "mensagem": "A data cai no fim de semana. Considere um dia útil.", "sugestao_data": best["data"]}
-    projected = (selected["notas"] if selected else 0) + incoming
-    if selected and best["data"] != selected["data"] and projected > best["notas"] + 1:
-        return {"nivel": "sugestao", "mensagem": f"{selected['dia']} ficará com {projected} nota(s). {best['dia']} possui {best['notas']}. Para equalizar, prefira {best['dia']}.", "sugestao_data": best["data"]}
-    return {"nivel": "ok", "mensagem": "A distribuição está equilibrada para a semana selecionada.", "sugestao_data": target.isoformat()}
+        next_day = next_business_day(target)
+        return {
+            "nivel": "bloqueio",
+            "pode_salvar": False,
+            "mensagem": "A data selecionada cai no fim de semana. Selecione um dia útil.",
+            "sugestao_data": next_day.isoformat(),
+        }
+
+    loads = available_workdays(target)
+    selected = next((item for item in loads if item["data"] == target.isoformat()), None)
+    current = selected["notas"] if selected else 0
+    projected = current + incoming
+
+    candidates_ideal = [
+        item for item in loads
+        if item["data"] != target.isoformat() and item["notas"] + incoming <= DAILY_TARGET
+    ]
+    candidates_limit = [
+        item for item in loads
+        if item["data"] != target.isoformat() and item["notas"] + incoming <= DAILY_LIMIT
+    ]
+    if candidates_ideal:
+        best = min(candidates_ideal, key=lambda item: (item["notas"], item["data"]))
+    elif candidates_limit:
+        best = min(candidates_limit, key=lambda item: (item["notas"], item["data"]))
+    else:
+        best = min(loads, key=lambda item: (item["notas"], item["data"]))
+
+    if projected > DAILY_LIMIT:
+        return {
+            "nivel": "bloqueio",
+            "pode_salvar": False,
+            "mensagem": f"A data chegaria a {projected} notas, acima do limite permitido de {DAILY_LIMIT}. Agende o excedente para {best['dia']}.",
+            "sugestao_data": best["data"],
+        }
+
+    if projected > DAILY_TARGET:
+        return {
+            "nivel": "alerta",
+            "pode_salvar": True,
+            "mensagem": f"A data chegaria a {projected} notas. A capacidade ideal é {DAILY_TARGET}, mas o sistema permite até {DAILY_LIMIT}. Para equalizar, prefira {best['dia']}.",
+            "sugestao_data": best["data"],
+        }
+
+    if best["data"] != target.isoformat() and projected > best["notas"] + 1:
+        return {
+            "nivel": "sugestao",
+            "pode_salvar": True,
+            "mensagem": f"A data ficará com {projected} nota(s). {best['dia']} possui {best['notas']}. Para equalizar, prefira {best['dia']}.",
+            "sugestao_data": best["data"],
+        }
+
+    return {
+        "nivel": "ok",
+        "pode_salvar": True,
+        "mensagem": f"A data ficará com {projected} nota(s), dentro da capacidade operacional.",
+        "sugestao_data": target.isoformat(),
+    }
+
+
+def validate_capacity_or_raise(target: date, incoming: int) -> None:
+    result = equalization(target, incoming)
+    if not result.get("pode_salvar", False):
+        raise ValueError(result["mensagem"])
+
+
+def check_duplicate_invoice(
+    conn: sqlite3.Connection,
+    fornecedor_id: int | None,
+    numero_nota: str,
+    serie: str | None,
+    chave_acesso: str | None,
+    ignore_appointment_id: int | None = None,
+) -> None:
+    params: list[Any] = []
+    if chave_acesso:
+        query = """
+            SELECT nf.*, ag.data_agendada
+            FROM notas_fiscais nf
+            JOIN agendamentos ag ON ag.id = nf.agendamento_id
+            WHERE nf.chave_acesso = ?
+        """
+        params.append(chave_acesso)
+        if ignore_appointment_id:
+            query += " AND nf.agendamento_id <> ?"
+            params.append(ignore_appointment_id)
+        existing = conn.execute(query, params).fetchone()
+        if existing:
+            ag_date = datetime.strptime(existing["data_agendada"], "%Y-%m-%d").strftime("%d/%m/%Y")
+            raise ValueError(f"A NF-e {numero_nota} já foi agendada em {ag_date}.")
+        return
+
+    if fornecedor_id:
+        query = """
+            SELECT nf.*, ag.data_agendada
+            FROM notas_fiscais nf
+            JOIN agendamentos ag ON ag.id = nf.agendamento_id
+            WHERE nf.fornecedor_id = ?
+              AND nf.numero_nota = ?
+              AND COALESCE(nf.serie, '') = COALESCE(?, '')
+        """
+        params = [fornecedor_id, numero_nota, serie or ""]
+        if ignore_appointment_id:
+            query += " AND nf.agendamento_id <> ?"
+            params.append(ignore_appointment_id)
+        existing = conn.execute(query, params).fetchone()
+        if existing:
+            ag_date = datetime.strptime(existing["data_agendada"], "%Y-%m-%d").strftime("%d/%m/%Y")
+            raise ValueError(f"A nota {numero_nota} já foi agendada em {ag_date}.")
 
 
 def serialize_row(row: sqlite3.Row) -> dict[str, Any]:
     notes = notes_from_row(row)
+    xml_files = files_from_row(row, "xml")
+    oc_files = files_from_row(row, "oc")
+    hora = row["hora_agendada"] if "hora_agendada" in row.keys() else None
+    inicio = row["horario_inicio"] if "horario_inicio" in row.keys() else None
+    fim = row["horario_fim"] if "horario_fim" in row.keys() else None
+
     return {
         "id": row["id"],
         "data_agendada": row["data_agendada"],
+        "hora_agendada": hora or inicio,
         "tipo_agendamento": row["tipo_agendamento"] or "notas",
+        "status": row["status"] or "agendado",
+        "fornecedor_id": row["fornecedor_id"],
+        "fornecedor_cnpj": row["fornecedor_cnpj"],
+        "fornecedor_cnpj_formatado": format_cnpj(row["fornecedor_cnpj"]),
         "fornecedor": None if row["fornecedor"] == "N/A" else row["fornecedor"],
         "quantidade_notas": len(notes),
-        "total_volumes": sum(int(n["volumes"]) for n in notes),
+        "total_volumes": sum(int(note["volumes"] or 0) for note in notes),
         "observacao": row["observacao"],
+        "horario_inicio": inicio or hora,
+        "horario_fim": fim,
         "notas": notes,
-        "xml_arquivos": files_from_row(row, "xml"),
-        "oc_arquivos": files_from_row(row, "oc"),
+        "xml_arquivos": xml_files,
+        "oc_arquivos": oc_files,
         "criado_em": row["criado_em"],
+        "atualizado_em": row["atualizado_em"],
     }
 
 
@@ -220,12 +738,30 @@ def list_appointments():
     for row in rows:
         item = serialize_row(row)
         other = item["tipo_agendamento"] == "outro"
+        start = item["data_agendada"]
+        end = None
+        all_day = True
+        if item["horario_inicio"]:
+            start = f"{item['data_agendada']}T{item['horario_inicio']}"
+            all_day = False
+            if item["horario_fim"]:
+                end = f"{item['data_agendada']}T{item['horario_fim']}"
+
+        if other:
+            title = f"Outro | {item['observacao'] or 'Agendamento diverso'}"
+            color = "#7B61A8"
+        else:
+            hour_label = f"{item['hora_agendada']} | " if item.get("hora_agendada") else ""
+            title = f"{hour_label}{item['quantidade_notas']} nota(s) | {item['fornecedor']}"
+            color = "#B36B00" if item["quantidade_notas"] > DAILY_TARGET else "#1769E0"
+
         events.append({
             "id": item["id"],
-            "title": f"Outro | {item['observacao'] or 'Agendamento diverso'}" if other else f"{item['quantidade_notas']} nota(s) | {item['fornecedor']}",
-            "start": item["data_agendada"],
-            "allDay": True,
-            "color": "#7B61A8" if other else "#1769E0",
+            "title": title,
+            "start": start,
+            "end": end,
+            "allDay": all_day,
+            "color": color,
             "extendedProps": item,
         })
     return jsonify(events)
@@ -235,15 +771,50 @@ def list_appointments():
 def indicators():
     reference = parse_date(request.args.get("data", date.today().isoformat()))
     monday, sunday = week_bounds(reference)
+    month_start, next_month = month_bounds(reference)
+
     with get_db() as conn:
-        row = conn.execute("""
-            SELECT COUNT(*) agendamentos,
-                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN quantidade_notas ELSE 0 END),0) notas,
-                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN volumes ELSE 0 END),0) volumes
-            FROM agendamentos WHERE data_agendada BETWEEN ? AND ?
-        """, (monday.isoformat(), sunday.isoformat())).fetchone()
-    notes = int(row["notas"] or 0)
-    return jsonify({"periodo": f"{monday.strftime('%d/%m')} a {sunday.strftime('%d/%m/%Y')}", "agendamentos": int(row["agendamentos"]), "notas": notes, "volumes": int(row["volumes"]), "media_notas_dia_util": round(notes / 5, 1), "carga_semana": daily_loads(reference)})
+        weekly = conn.execute(
+            """
+            SELECT COUNT(*) AS agendamentos,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN volumes ELSE 0 END), 0) AS volumes
+            FROM agendamentos
+            WHERE data_agendada BETWEEN ? AND ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
+            """,
+            (monday.isoformat(), sunday.isoformat()),
+        ).fetchone()
+        monthly = conn.execute(
+            """
+            SELECT COUNT(*) AS agendamentos,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN volumes ELSE 0 END), 0) AS volumes
+            FROM agendamentos
+            WHERE data_agendada >= ?
+              AND data_agendada < ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
+            """,
+            (month_start.isoformat(), next_month.isoformat()),
+        ).fetchone()
+
+    weekly_notes = int(weekly["notas"] or 0)
+    return jsonify({
+        "periodo": f"{monday.strftime('%d/%m')} a {sunday.strftime('%d/%m/%Y')}",
+        "semana": {
+            "agendamentos": int(weekly["agendamentos"] or 0),
+            "notas": weekly_notes,
+            "volumes": int(weekly["volumes"] or 0),
+            "media_notas_dia_util": round(weekly_notes / 5, 1),
+            "carga_semana": daily_loads(reference),
+        },
+        "mes": {
+            "agendamentos": int(monthly["agendamentos"] or 0),
+            "notas": int(monthly["notas"] or 0),
+            "volumes": int(monthly["volumes"] or 0),
+            "periodo": month_start.strftime("%m/%Y"),
+        },
+    })
 
 
 @app.get("/api/sugestao")
@@ -256,6 +827,46 @@ def suggestion():
     return jsonify(equalization(target, quantity))
 
 
+@app.post("/api/xml/pre-analise")
+def xml_preview():
+    try:
+        xml_files = request.files.getlist("xml")
+        parsed = parse_xml_files(xml_files)
+        groups = group_parsed_xmls(parsed)
+        return jsonify({
+            "ok": True,
+            "total_fornecedores": len(groups),
+            "total_notas": len(parsed),
+            "grupos": list(groups.values()),
+        })
+    except ValueError as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+
+
+def insert_manual_notes(conn: sqlite3.Connection, appointment_id: int, notes: list[dict[str, Any]], fornecedor_id: int | None = None, fornecedor_cnpj: str | None = None) -> None:
+    for note in notes:
+        conn.execute(
+            """
+            INSERT INTO notas_fiscais (
+                agendamento_id, fornecedor_id, fornecedor_cnpj, numero_nota, serie,
+                chave_acesso, volumes, ordem_compra, tem_oc
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                appointment_id,
+                fornecedor_id,
+                fornecedor_cnpj,
+                note["numero_nota"],
+                note.get("serie"),
+                note.get("chave_acesso"),
+                int(note.get("volumes") or 0),
+                note.get("ordem_compra"),
+                1 if note.get("tem_oc") else 0,
+            ),
+        )
+
+
 @app.post("/api/agendamentos")
 def create_appointment():
     try:
@@ -263,59 +874,310 @@ def create_appointment():
         appointment_type = request.form.get("tipo_agendamento", "notas")
         supplier = request.form.get("fornecedor", "").strip()
         observation = request.form.get("observacao", "").strip()
-        notes: list[dict[str, Any]] = []
+        hora_agendada, horario_inicio, horario_fim = resolve_schedule_time()
+
+        xml_files = request.files.getlist("xml")
+        oc_files = request.files.getlist("oc")
+        parsed_xmls = parse_xml_files(xml_files)
 
         if appointment_type == "notas":
+            if parsed_xmls:
+                validate_capacity_or_raise(scheduled, len(parsed_xmls))
+                groups = group_parsed_xmls(parsed_xmls)
+                created_ids: list[int] = []
+
+                with get_db() as conn:
+                    for group in groups.values():
+                        supplier_id = upsert_supplier(conn, group["cnpj"], group["razao_social"], group["nome_fantasia"])
+                        for note in group["notas"]:
+                            check_duplicate_invoice(conn, supplier_id, note["numero_nota"], note["serie"], note["chave_acesso"])
+
+                        related_storages = []
+                        for parsed in group["notas"]:
+                            for storage in xml_files:
+                                if storage.filename == parsed["arquivo"]:
+                                    related_storages.append(storage)
+                                    break
+
+                        saved_xmls = save_uploads(related_storages, "xml", scheduled)
+                        saved_ocs = save_uploads(oc_files, "oc", scheduled)
+                        notes_payload: list[dict[str, Any]] = []
+                        for index, note in enumerate(group["notas"]):
+                            xml_file = saved_xmls[index] if index < len(saved_xmls) else {}
+                            notes_payload.append({
+                                "numero_nota": note["numero_nota"],
+                                "serie": note["serie"],
+                                "chave_acesso": note["chave_acesso"],
+                                "volumes": note["volumes"],
+                                "ordem_compra": note["ordem_compra"],
+                                "tem_oc": note["tem_oc"],
+                                "xml_nome": xml_file.get("nome"),
+                                "xml_path": xml_file.get("path"),
+                            })
+
+                        first_xml = saved_xmls[0] if saved_xmls else {}
+                        first_oc = saved_ocs[0] if saved_ocs else {}
+                        cursor = conn.execute(
+                            """
+                            INSERT INTO agendamentos (
+                                data_agendada, hora_agendada, horario_inicio, horario_fim,
+                                fornecedor, numero_nota, quantidade_notas, volumes, observacao,
+                                xml_nome, xml_path, oc_nome, oc_path, tipo_agendamento,
+                                notas_json, xml_arquivos_json, oc_arquivos_json,
+                                fornecedor_id, fornecedor_cnpj, status, atualizado_em
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim,
+                                group["razao_social"], notes_payload[0]["numero_nota"], len(notes_payload),
+                                sum(int(note["volumes"] or 0) for note in notes_payload), observation,
+                                first_xml.get("nome"), first_xml.get("path"), first_oc.get("nome"), first_oc.get("path"),
+                                "notas", json.dumps(notes_payload, ensure_ascii=False),
+                                json.dumps(saved_xmls, ensure_ascii=False), json.dumps(saved_ocs, ensure_ascii=False),
+                                supplier_id, group["cnpj"], "agendado", datetime.now().isoformat(timespec="seconds"),
+                            ),
+                        )
+                        appointment_id = int(cursor.lastrowid)
+                        created_ids.append(appointment_id)
+                        for note in notes_payload:
+                            conn.execute(
+                                """
+                                INSERT INTO notas_fiscais (
+                                    agendamento_id, fornecedor_id, fornecedor_cnpj, numero_nota,
+                                    serie, chave_acesso, volumes, ordem_compra, tem_oc, xml_nome, xml_path
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    appointment_id, supplier_id, group["cnpj"], note["numero_nota"],
+                                    note["serie"], note["chave_acesso"], int(note["volumes"] or 0),
+                                    note["ordem_compra"], 1 if note["tem_oc"] else 0,
+                                    note["xml_nome"], note["xml_path"],
+                                ),
+                            )
+
+                return jsonify({
+                    "ok": True,
+                    "ids": created_ids,
+                    "mensagem": f"{len(created_ids)} agendamento(s) criado(s) com base nos CNPJs identificados nos XMLs.",
+                }), 201
+
             quantity = int(request.form.get("quantidade_notas", "0"))
             numbers = request.form.getlist("numero_nota[]")
             volumes = request.form.getlist("volumes_nota[]")
             if not supplier or quantity < 1 or len(numbers) != quantity or len(volumes) != quantity:
                 raise ValueError("Preencha fornecedor e todas as notas antes de salvar.")
-            for i in range(quantity):
-                number = numbers[i].strip()
-                volume = int(volumes[i] or 0)
+            validate_capacity_or_raise(scheduled, quantity)
+
+            notes: list[dict[str, Any]] = []
+            for index in range(quantity):
+                number = numbers[index].strip()
+                volume = int(volumes[index] or 0)
                 if not number or volume < 0:
-                    raise ValueError(f"Revise os dados da nota {i + 1}.")
-                notes.append({"numero_nota": number, "volumes": volume})
-            legacy_number = notes[0]["numero_nota"]
-            total_volumes = sum(n["volumes"] for n in notes)
-        elif appointment_type == "outro":
+                    raise ValueError(f"Revise os dados da nota {index + 1}.")
+                notes.append({"numero_nota": number, "serie": None, "chave_acesso": None, "volumes": volume, "ordem_compra": None, "tem_oc": False})
+
+            saved_ocs = save_uploads(oc_files, "oc", scheduled)
+            first_oc = saved_ocs[0] if saved_ocs else {}
+            with get_db() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO agendamentos (
+                        data_agendada, hora_agendada, horario_inicio, horario_fim, fornecedor,
+                        numero_nota, quantidade_notas, volumes, observacao, oc_nome, oc_path,
+                        tipo_agendamento, notas_json, xml_arquivos_json, oc_arquivos_json,
+                        status, atualizado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim, supplier,
+                        notes[0]["numero_nota"], quantity, sum(int(note["volumes"] or 0) for note in notes),
+                        observation, first_oc.get("nome"), first_oc.get("path"), "notas",
+                        json.dumps(notes, ensure_ascii=False), "[]", json.dumps(saved_ocs, ensure_ascii=False),
+                        "agendado", datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
+                appointment_id = int(cursor.lastrowid)
+                insert_manual_notes(conn, appointment_id, notes)
+            return jsonify({"ok": True, "id": appointment_id, "mensagem": "Agendamento incluído com sucesso."}), 201
+
+        if appointment_type == "outro":
             if not observation:
                 raise ValueError("Descreva o outro tipo de agendamento.")
-            supplier, quantity, legacy_number, total_volumes = supplier or "N/A", 1, "N/A", 0
-        else:
-            raise ValueError("Tipo de agendamento inválido.")
+            saved_ocs = save_uploads(oc_files, "oc", scheduled)
+            first_oc = saved_ocs[0] if saved_ocs else {}
+            with get_db() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO agendamentos (
+                        data_agendada, hora_agendada, horario_inicio, horario_fim, fornecedor,
+                        numero_nota, quantidade_notas, volumes, observacao, oc_nome, oc_path,
+                        tipo_agendamento, notas_json, xml_arquivos_json, oc_arquivos_json,
+                        status, atualizado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim, supplier or "N/A",
+                        "N/A", 1, 0, observation, first_oc.get("nome"), first_oc.get("path"),
+                        "outro", "[]", "[]", json.dumps(saved_ocs, ensure_ascii=False),
+                        "agendado", datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
+            return jsonify({"ok": True, "id": cursor.lastrowid, "mensagem": "Agendamento incluído com sucesso."}), 201
 
-        xml_files = save_uploads(request.files.getlist("xml"), "xml", scheduled)
-        oc_files = save_uploads(request.files.getlist("oc"), "oc", scheduled)
-        first_xml = xml_files[0] if xml_files else {}
-        first_oc = oc_files[0] if oc_files else {}
+        raise ValueError("Tipo de agendamento inválido.")
+    except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+
+
+@app.put("/api/agendamentos/<int:appointment_id>")
+def update_appointment(appointment_id: int):
+    try:
+        scheduled = parse_date(request.form.get("data_agendada", ""))
+        supplier = request.form.get("fornecedor", "").strip()
+        observation = request.form.get("observacao", "").strip()
+        status = request.form.get("status", "agendado").strip() or "agendado"
+        hora_agendada, horario_inicio, horario_fim = resolve_schedule_time()
+        numbers = request.form.getlist("numero_nota[]")
+        volumes = request.form.getlist("volumes_nota[]")
 
         with get_db() as conn:
-            cursor = conn.execute("""
-                INSERT INTO agendamentos (
-                    data_agendada, fornecedor, numero_nota, quantidade_notas, volumes,
-                    observacao, xml_nome, xml_path, oc_nome, oc_path,
-                    tipo_agendamento, notas_json, xml_arquivos_json, oc_arquivos_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                scheduled.isoformat(), supplier, legacy_number, quantity, total_volumes,
-                observation, first_xml.get("nome"), first_xml.get("path"), first_oc.get("nome"), first_oc.get("path"),
-                appointment_type, json.dumps(notes, ensure_ascii=False), json.dumps(xml_files, ensure_ascii=False), json.dumps(oc_files, ensure_ascii=False),
-            ))
-        return jsonify({"ok": True, "id": cursor.lastrowid, "mensagem": "Agendamento incluído com sucesso."}), 201
-    except (ValueError, TypeError) as exc:
+            row = conn.execute("SELECT * FROM agendamentos WHERE id = ?", (appointment_id,)).fetchone()
+            if not row:
+                return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
+
+            if row["tipo_agendamento"] == "outro":
+                conn.execute(
+                    """
+                    UPDATE agendamentos
+                       SET data_agendada = ?, hora_agendada = ?, horario_inicio = ?, horario_fim = ?,
+                           fornecedor = ?, observacao = ?, status = ?, atualizado_em = ?
+                     WHERE id = ?
+                    """,
+                    (scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim, supplier or "N/A", observation, status, datetime.now().isoformat(timespec="seconds"), appointment_id),
+                )
+                return jsonify({"ok": True, "mensagem": "Agendamento atualizado."})
+
+            if not supplier:
+                raise ValueError("Informe o fornecedor.")
+            if not numbers:
+                raise ValueError("Informe ao menos uma nota.")
+
+            notes: list[dict[str, Any]] = []
+            for index, number in enumerate(numbers):
+                clean_number = number.strip()
+                if not clean_number:
+                    raise ValueError(f"Informe o número da nota {index + 1}.")
+                try:
+                    volume = max(0, int(volumes[index] or 0))
+                except (IndexError, ValueError):
+                    volume = 0
+                notes.append({"numero_nota": clean_number, "serie": None, "chave_acesso": None, "volumes": volume, "ordem_compra": None, "tem_oc": False})
+
+            old_quantity = int(row["quantidade_notas"] or 0)
+            increment = max(0, len(notes) - old_quantity)
+            if increment:
+                validate_capacity_or_raise(scheduled, increment)
+
+            conn.execute("DELETE FROM notas_fiscais WHERE agendamento_id = ?", (appointment_id,))
+            insert_manual_notes(conn, appointment_id, notes, row["fornecedor_id"], row["fornecedor_cnpj"])
+            conn.execute(
+                """
+                UPDATE agendamentos
+                   SET data_agendada = ?, hora_agendada = ?, horario_inicio = ?, horario_fim = ?,
+                       fornecedor = ?, numero_nota = ?, quantidade_notas = ?, volumes = ?,
+                       observacao = ?, notas_json = ?, status = ?, atualizado_em = ?
+                 WHERE id = ?
+                """,
+                (
+                    scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim,
+                    supplier, notes[0]["numero_nota"], len(notes), sum(int(note["volumes"] or 0) for note in notes),
+                    observation, json.dumps(notes, ensure_ascii=False), status,
+                    datetime.now().isoformat(timespec="seconds"), appointment_id,
+                ),
+            )
+        return jsonify({"ok": True, "mensagem": "Agendamento atualizado."})
+    except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+
+
+@app.post("/api/agendamentos/<int:appointment_id>/arquivos")
+def append_appointment_files(appointment_id: int):
+    try:
+        xml_files = request.files.getlist("xml")
+        oc_files = request.files.getlist("oc")
+
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM agendamentos WHERE id = ?", (appointment_id,)).fetchone()
+            if not row:
+                return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
+
+            scheduled = parse_date(row["data_agendada"])
+            current_xmls = files_from_row(row, "xml")
+            current_ocs = files_from_row(row, "oc")
+            parsed_xmls = parse_xml_files(xml_files)
+
+            if parsed_xmls and row["fornecedor_cnpj"]:
+                for parsed in parsed_xmls:
+                    if parsed["cnpj"] != row["fornecedor_cnpj"]:
+                        raise ValueError("O XML selecionado pertence a outro CNPJ. Crie um novo agendamento para o fornecedor divergente.")
+
+            for parsed in parsed_xmls:
+                check_duplicate_invoice(conn, row["fornecedor_id"], parsed["numero_nota"], parsed["serie"], parsed["chave_acesso"], appointment_id)
+
+            saved_xmls = save_uploads(xml_files, "xml", scheduled)
+            saved_ocs = save_uploads(oc_files, "oc", scheduled)
+
+            for index, parsed in enumerate(parsed_xmls):
+                xml_file = saved_xmls[index] if index < len(saved_xmls) else {}
+                conn.execute(
+                    """
+                    INSERT INTO notas_fiscais (
+                        agendamento_id, fornecedor_id, fornecedor_cnpj, numero_nota,
+                        serie, chave_acesso, volumes, ordem_compra, tem_oc, xml_nome, xml_path
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        appointment_id, row["fornecedor_id"], row["fornecedor_cnpj"], parsed["numero_nota"],
+                        parsed["serie"], parsed["chave_acesso"], int(parsed["volumes"] or 0),
+                        parsed["ordem_compra"], 1 if parsed["tem_oc"] else 0,
+                        xml_file.get("nome"), xml_file.get("path"),
+                    ),
+                )
+
+            new_xmls = current_xmls + saved_xmls
+            new_ocs = current_ocs + saved_ocs
+            notes = notes_from_db(appointment_id)
+            conn.execute(
+                """
+                UPDATE agendamentos
+                   SET quantidade_notas = ?, volumes = ?, xml_arquivos_json = ?,
+                       oc_arquivos_json = ?, atualizado_em = ?
+                 WHERE id = ?
+                """,
+                (
+                    len(notes), sum(int(note["volumes"] or 0) for note in notes),
+                    json.dumps(new_xmls, ensure_ascii=False), json.dumps(new_ocs, ensure_ascii=False),
+                    datetime.now().isoformat(timespec="seconds"), appointment_id,
+                ),
+            )
+        return jsonify({"ok": True, "mensagem": "Arquivos adicionados ao agendamento."})
+    except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
         return jsonify({"ok": False, "mensagem": str(exc)}), 400
 
 
 @app.delete("/api/agendamentos/<int:appointment_id>")
 def delete_appointment(appointment_id: int):
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM agendamentos WHERE id=?", (appointment_id,)).fetchone()
+        row = conn.execute("SELECT * FROM agendamentos WHERE id = ?", (appointment_id,)).fetchone()
         if not row:
             return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
         files = files_from_row(row, "xml") + files_from_row(row, "oc")
-        conn.execute("DELETE FROM agendamentos WHERE id=?", (appointment_id,))
+        conn.execute("DELETE FROM agendamentos WHERE id = ?", (appointment_id,))
     for item in files:
         try:
             (UPLOAD_FOLDER / item["path"]).unlink(missing_ok=True)
@@ -324,13 +1186,122 @@ def delete_appointment(appointment_id: int):
     return jsonify({"ok": True, "mensagem": "Agendamento excluído."})
 
 
+@app.get("/api/fornecedores")
+def list_suppliers():
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT f.id, f.cnpj, f.razao_social, f.nome_fantasia, f.criado_em, f.ultimo_agendamento_em,
+                   COUNT(a.id) AS total_agendamentos,
+                   COALESCE(SUM(CASE WHEN a.tipo_agendamento = 'notas' THEN a.quantidade_notas ELSE 0 END), 0) AS total_notas,
+                   COALESCE(SUM(CASE WHEN a.tipo_agendamento = 'notas' THEN a.volumes ELSE 0 END), 0) AS total_volumes,
+                   MIN(a.data_agendada) AS primeiro_agendamento,
+                   MAX(a.data_agendada) AS ultima_data_agendada,
+                   MIN(CASE WHEN a.data_agendada >= date('now') THEN a.data_agendada END) AS proximo_agendamento
+            FROM fornecedores f
+            LEFT JOIN agendamentos a ON a.fornecedor_id = f.id
+            GROUP BY f.id
+            ORDER BY f.razao_social
+            """
+        ).fetchall()
+
+    return jsonify([
+        {
+            "id": row["id"],
+            "cnpj": row["cnpj"],
+            "cnpj_formatado": format_cnpj(row["cnpj"]),
+            "razao_social": row["razao_social"],
+            "nome_fantasia": row["nome_fantasia"],
+            "total_agendamentos": int(row["total_agendamentos"] or 0),
+            "total_notas": int(row["total_notas"] or 0),
+            "total_volumes": int(row["total_volumes"] or 0),
+            "primeiro_agendamento": row["primeiro_agendamento"],
+            "ultima_data_agendada": row["ultima_data_agendada"],
+            "proximo_agendamento": row["proximo_agendamento"],
+            "criado_em": row["criado_em"],
+        }
+        for row in rows
+    ])
+
+
+@app.get("/api/fornecedores/<int:supplier_id>")
+def supplier_profile(supplier_id: int):
+    today = date.today().isoformat()
+    month_start, next_month = month_bounds(date.today())
+    with get_db() as conn:
+        supplier = conn.execute("SELECT * FROM fornecedores WHERE id = ?", (supplier_id,)).fetchone()
+        if not supplier:
+            return jsonify({"ok": False, "mensagem": "Fornecedor não encontrado."}), 404
+        totals = conn.execute(
+            """
+            SELECT COUNT(*) AS total_agendamentos,
+                   COALESCE(SUM(quantidade_notas), 0) AS total_notas,
+                   COALESCE(SUM(volumes), 0) AS total_volumes,
+                   MIN(data_agendada) AS primeira_data,
+                   MAX(data_agendada) AS ultima_data,
+                   MIN(CASE WHEN data_agendada >= ? THEN data_agendada END) AS proxima_data
+            FROM agendamentos
+            WHERE fornecedor_id = ? AND tipo_agendamento = 'notas'
+            """,
+            (today, supplier_id),
+        ).fetchone()
+        monthly = conn.execute(
+            """
+            SELECT COUNT(*) AS agendamentos,
+                   COALESCE(SUM(quantidade_notas), 0) AS notas,
+                   COALESCE(SUM(volumes), 0) AS volumes
+            FROM agendamentos
+            WHERE fornecedor_id = ? AND tipo_agendamento = 'notas'
+              AND data_agendada >= ? AND data_agendada < ?
+            """,
+            (supplier_id, month_start.isoformat(), next_month.isoformat()),
+        ).fetchone()
+        appointments = conn.execute(
+            "SELECT * FROM agendamentos WHERE fornecedor_id = ? ORDER BY data_agendada DESC, COALESCE(hora_agendada, horario_inicio, '23:59') DESC, id DESC",
+            (supplier_id,),
+        ).fetchall()
+
+    return jsonify({
+        "fornecedor": {
+            "id": supplier["id"],
+            "cnpj": supplier["cnpj"],
+            "cnpj_formatado": format_cnpj(supplier["cnpj"]),
+            "razao_social": supplier["razao_social"],
+            "nome_fantasia": supplier["nome_fantasia"],
+            "criado_em": supplier["criado_em"],
+            "ultimo_agendamento_em": supplier["ultimo_agendamento_em"],
+        },
+        "indicadores": {
+            "total_agendamentos": int(totals["total_agendamentos"] or 0),
+            "total_notas": int(totals["total_notas"] or 0),
+            "total_volumes": int(totals["total_volumes"] or 0),
+            "primeira_data": totals["primeira_data"],
+            "ultima_data": totals["ultima_data"],
+            "proxima_data": totals["proxima_data"],
+            "mes": {
+                "agendamentos": int(monthly["agendamentos"] or 0),
+                "notas": int(monthly["notas"] or 0),
+                "volumes": int(monthly["volumes"] or 0),
+            },
+        },
+        "agendamentos": [serialize_row(row) for row in appointments],
+    })
+
+
 @app.get("/uploads/<path:filename>")
 def uploaded_file(filename: str):
     return send_from_directory(app.config["UPLOAD_FOLDER"], filename, as_attachment=True)
 
 
 def report_items() -> list[dict[str, Any]]:
-    return [serialize_row(row) for row in query_appointments(request.args.get("inicio", ""), request.args.get("fim", ""), request.args.get("fornecedor", "").strip())]
+    return [
+        serialize_row(row)
+        for row in query_appointments(
+            request.args.get("inicio", ""),
+            request.args.get("fim", ""),
+            request.args.get("fornecedor", "").strip(),
+        )
+    ]
 
 
 @app.get("/relatorio.csv")
@@ -342,22 +1313,80 @@ def report_csv():
     writer.writerow(["RELATÓRIO DE AGENDAMENTOS"])
     writer.writerow(["Gerado em", datetime.now().strftime("%d/%m/%Y %H:%M")])
     writer.writerow([])
-    writer.writerow(["ID", "Data", "Tipo", "Fornecedor", "Nota", "Volumes", "Observação", "XMLs", "OCs", "Criado em"])
+    writer.writerow([
+        "ID", "Data", "Hora agendada", "Horário início", "Horário fim", "Status", "Tipo", "CNPJ",
+        "Fornecedor", "Nota", "Série", "Chave NF-e", "Volumes", "OC identificada",
+        "Ordem de compra", "Observação", "XMLs", "OCs", "Criado em",
+    ])
+
+    total_agendamentos = len(items)
+    total_notas = 0
+    total_volumes = 0
     for item in items:
-        notes = item["notas"] or [{"numero_nota": "", "volumes": ""}]
-        for i, note in enumerate(notes):
-            first = i == 0
-            writer.writerow([item["id"] if first else "", datetime.strptime(item["data_agendada"], "%Y-%m-%d").strftime("%d/%m/%Y") if first else "", item["tipo_agendamento"] if first else "", item["fornecedor"] or "" if first else "", note["numero_nota"], note["volumes"], item["observacao"] or "" if first else "", " | ".join(f["nome"] for f in item["xml_arquivos"]) if first else "", " | ".join(f["nome"] for f in item["oc_arquivos"]) if first else "", item["criado_em"] if first else ""])
+        notes = item["notas"] or [{"numero_nota": "", "serie": "", "chave_acesso": "", "volumes": "", "tem_oc": False, "ordem_compra": ""}]
+        for index, note in enumerate(notes):
+            first = index == 0
+            total_notas += 1 if note.get("numero_nota") else 0
+            try:
+                total_volumes += int(note.get("volumes") or 0)
+            except ValueError:
+                pass
+            data_formatada = datetime.strptime(item["data_agendada"], "%Y-%m-%d").strftime("%d/%m/%Y") if first else ""
+            writer.writerow([
+                item["id"] if first else "",
+                data_formatada,
+                item["hora_agendada"] or "" if first else "",
+                item["horario_inicio"] or "" if first else "",
+                item["horario_fim"] or "" if first else "",
+                item["status"] if first else "",
+                item["tipo_agendamento"] if first else "",
+                item["fornecedor_cnpj_formatado"] if first else "",
+                item["fornecedor"] or "" if first else "",
+                note.get("numero_nota", ""),
+                note.get("serie") or "",
+                note.get("chave_acesso") or "",
+                note.get("volumes", ""),
+                "Sim" if note.get("tem_oc") else "Não",
+                note.get("ordem_compra") or "",
+                item["observacao"] or "" if first else "",
+                " | ".join(file["nome"] for file in item["xml_arquivos"]) if first else "",
+                " | ".join(file["nome"] for file in item["oc_arquivos"]) if first else "",
+                item["criado_em"] if first else "",
+            ])
+    writer.writerow([])
+    writer.writerow(["Resumo"])
+    writer.writerow(["Total de agendamentos", total_agendamentos])
+    writer.writerow(["Total de notas", total_notas])
+    writer.writerow(["Total de volumes", total_volumes])
     filename = f"relatorio_agendamentos_{date.today().isoformat()}.csv"
-    return Response(output.getvalue(), mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/relatorio.json")
 def report_json():
     items = report_items()
-    payload = {"gerado_em": datetime.now().isoformat(timespec="seconds"), "filtros": {"inicio": request.args.get("inicio") or None, "fim": request.args.get("fim") or None, "fornecedor": request.args.get("fornecedor") or None}, "total_agendamentos": len(items), "agendamentos": items}
+    payload = {
+        "gerado_em": datetime.now().isoformat(timespec="seconds"),
+        "filtros": {
+            "inicio": request.args.get("inicio") or None,
+            "fim": request.args.get("fim") or None,
+            "fornecedor": request.args.get("fornecedor") or None,
+        },
+        "total_agendamentos": len(items),
+        "total_notas": sum(len(item["notas"]) for item in items),
+        "total_volumes": sum(item["total_volumes"] for item in items),
+        "agendamentos": items,
+    }
     filename = f"relatorio_agendamentos_{date.today().isoformat()}.json"
-    return Response(json.dumps(payload, ensure_ascii=False, indent=2), mimetype="application/json", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return Response(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.errorhandler(413)
@@ -368,4 +1397,8 @@ def too_large(_error):
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5050")), debug=True)
+    app.run(
+        host="127.0.0.1",
+        port=int(os.environ.get("PORT", "5050")),
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+    )

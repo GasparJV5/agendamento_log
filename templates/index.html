@@ -4,48 +4,97 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Agenda de Recebimento</title>
-  <link href="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.css" rel="stylesheet">
-  <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.css">
+  <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
-<header class="topbar"><div class="brand"><span class="brand-mark">AR</span><div><strong>Agenda de Recebimento</strong><small>Planejamento e equalização semanal</small></div></div><button class="btn btn-primary" id="openForm">+ Novo agendamento</button></header>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">AR</span>
+    <div><strong>Agenda de Recebimento</strong><small>Planejamento, fornecedores e equalização semanal</small></div>
+  </div>
+  <div class="top-actions">
+    <button type="button" class="btn btn-light" id="openSuppliers">Fornecedores</button>
+    <button type="button" class="btn btn-primary" id="openForm">+ Novo agendamento</button>
+  </div>
+</header>
+
 <main class="container">
-  <section class="hero"><div><p class="eyebrow">VISÃO OPERACIONAL</p><h1>Recebimentos sob controle</h1><p id="periodo">Carregando período...</p></div><button class="btn btn-light" id="openReport">Exportar relatório</button></section>
-  <section class="kpis"><article class="kpi"><span>Notas na semana</span><strong id="kpiNotas">0</strong><small>Quantidade prevista</small></article><article class="kpi"><span>Média por dia útil</span><strong id="kpiMedia">0</strong><small>Notas / 5 dias</small></article><article class="kpi"><span>Agendamentos</span><strong id="kpiAgendamentos">0</strong><small>Registros na semana</small></article><article class="kpi"><span>Volumes</span><strong id="kpiVolumes">0</strong><small>Total informado</small></article></section>
-  <section class="workspace"><article class="panel calendar-panel"><div id="calendar"></div></article><aside class="panel week-panel"><p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div><div class="tip"><strong>Dica de equalização</strong><p>O sistema compara a quantidade de notas e sugere o dia útil menos carregado.</p></div></aside></section>
+  <section class="hero">
+    <div><p class="eyebrow">VISÃO OPERACIONAL</p><h1>Recebimentos sob controle</h1><p id="periodo">Carregando período...</p></div>
+    <button type="button" class="btn btn-light" id="openReport">Exportar relatório</button>
+  </section>
+
+  <section class="kpis">
+    <article class="kpi"><span>Notas na semana</span><strong id="kpiNotas">0</strong><small>Quantidade prevista</small></article>
+    <article class="kpi"><span>Média por dia útil</span><strong id="kpiMedia">0</strong><small>Notas / 5 dias</small></article>
+    <article class="kpi"><span>Agendamentos na semana</span><strong id="kpiAgendamentos">0</strong><small>Registros semanais</small></article>
+    <article class="kpi"><span>Volumes na semana</span><strong id="kpiVolumes">0</strong><small>Total informado</small></article>
+  </section>
+
+  <section class="kpis monthly-kpis">
+    <article class="kpi kpi-month"><span>Notas no mês</span><strong id="kpiNotasMes">0</strong><small id="kpiMesPeriodo">Mês atual</small></article>
+    <article class="kpi kpi-month"><span>Volumes no mês</span><strong id="kpiVolumesMes">0</strong><small>Total mensal</small></article>
+    <article class="kpi kpi-month"><span>Agendamentos no mês</span><strong id="kpiAgendamentosMes">0</strong><small>Registros mensais</small></article>
+    <article class="kpi kpi-month"><span>Capacidade ideal</span><strong>100</strong><small>Limite permitido: 120 notas/dia</small></article>
+  </section>
+
+  <section class="workspace">
+    <article class="panel calendar-panel"><div id="calendar"></div></article>
+    <aside class="panel week-panel">
+      <p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div>
+      <div class="tip"><strong>Dica de equalização</strong><p>O sistema busca manter até 100 notas por dia e permite inclusão controlada até 120 notas.</p></div>
+    </aside>
+  </section>
 </main>
 
 <dialog id="formDialog">
-<form id="appointmentForm" enctype="multipart/form-data">
-  <div class="dialog-head"><div><p class="eyebrow">INCLUSÃO</p><h2>Novo agendamento</h2></div><button type="button" class="icon-btn close">×</button></div>
-  <div id="message" class="message hidden"></div>
-  <label class="type-flag"><input type="checkbox" id="outroTipo"><span><strong>Outro tipo de agendamento</strong><small>Inventário, manutenção, visita, auditoria ou bloqueio.</small></span></label>
-  <input type="hidden" name="tipo_agendamento" id="tipoAgendamento" value="notas">
-  <div class="form-grid">
-    <label>Data agendada*<input type="date" name="data_agendada" id="dataAgendada" required></label>
-    <label class="note-field">Quantidade de notas*<div class="quantity-line"><input type="number" name="quantidade_notas" id="quantidadeNotas" min="1" max="100" value="1" required><button type="button" class="btn btn-soft" id="prepareNotes">Preparar</button></div></label>
-    <label class="note-field full">Fornecedor*<input type="text" name="fornecedor" id="fornecedor" maxlength="200" required></label>
-    <section id="noteWizard" class="note-wizard full note-field">
-      <div class="wizard-top"><div><p class="eyebrow">NOTAS FISCAIS</p><strong id="wizardTitle">Nota 1 de 1</strong></div><span id="wizardProgress">0% concluído</span></div>
-      <div class="wizard-bar"><span id="wizardBar"></span></div>
-      <div class="wizard-fields"><label>Número da nota*<input type="text" id="currentNoteNumber" maxlength="100" placeholder="Ex.: NF-001"></label><label>Volumes*<input type="number" id="currentNoteVolumes" min="0" value="0"></label></div>
-      <div class="wizard-actions"><button type="button" class="btn btn-light" id="previousNote">Anterior</button><button type="button" class="btn btn-primary" id="nextNote">Salvar e próxima</button></div>
-      <div id="noteSummary" class="note-summary"></div>
-      <div id="hiddenNotes"></div>
-    </section>
-    <label class="note-field">Arquivos XML<input type="file" name="xml" id="xmlFiles" accept=".xml" multiple><small id="xmlCount">Nenhum arquivo selecionado</small></label>
-    <label class="note-field">Ordens de compra<input type="file" name="oc" id="ocFiles" accept=".pdf,.xml,.xlsx,.xls,.doc,.docx" multiple><small id="ocCount">Nenhum arquivo selecionado</small></label>
-    <label class="full">Observação<span id="observacaoObrigatoria"></span><textarea name="observacao" id="observacao" rows="3" maxlength="1000"></textarea></label>
-  </div>
-  <div id="suggestion" class="suggestion hidden"></div>
-  <div class="dialog-actions"><button type="button" class="btn btn-light close">Cancelar</button><button class="btn btn-primary" type="submit">Salvar agendamento</button></div>
-</form>
+  <form id="appointmentForm" enctype="multipart/form-data">
+    <input type="hidden" id="editingId">
+    <div class="dialog-head"><div><p class="eyebrow">INCLUSÃO / EDIÇÃO</p><h2 id="formTitle">Novo agendamento</h2></div><button type="button" class="icon-btn close">×</button></div>
+    <div id="message" class="message hidden"></div>
+    <label class="type-flag"><input type="checkbox" id="outroTipo"><span><strong>Outro tipo de agendamento</strong><small>Inventário, manutenção, visita, auditoria ou bloqueio.</small></span></label>
+    <input type="hidden" name="tipo_agendamento" id="tipoAgendamento" value="notas">
+
+    <div class="form-grid">
+      <label>Data agendada*<input type="date" name="data_agendada" id="dataAgendada" required></label>
+      <label>Hora agendada*<input type="time" name="hora_agendada" id="horaAgendada" required></label>
+      <label>Horário fim<input type="time" name="horario_fim" id="horarioFim"></label>
+      <label>Status<select name="status" id="statusAgendamento"><option value="agendado">Agendado</option><option value="recebido">Recebido</option><option value="recebido_parcial">Recebido parcial</option><option value="cancelado">Cancelado</option></select></label>
+
+      <label class="note-field">Quantidade de notas*<div class="quantity-line"><input type="number" name="quantidade_notas" id="quantidadeNotas" min="1" max="120" value="1" required><button type="button" class="btn btn-soft" id="prepareNotes">Preparar</button></div></label>
+      <label class="note-field full">Fornecedor*<input type="text" name="fornecedor" id="fornecedor" maxlength="200" required></label>
+
+      <section id="noteWizard" class="note-wizard full note-field">
+        <div class="wizard-top"><div><p class="eyebrow">NOTAS FISCAIS</p><strong id="wizardTitle">Nota 1 de 1</strong></div><span id="wizardProgress">0% concluído</span></div>
+        <div class="wizard-bar"><span id="wizardBar"></span></div>
+        <div class="wizard-fields"><label>Número da nota*<input type="text" id="currentNoteNumber" maxlength="100" placeholder="Ex.: NF-001"></label><label>Volumes*<input type="number" id="currentNoteVolumes" min="0" value="0"></label></div>
+        <div class="wizard-actions"><button type="button" class="btn btn-light" id="previousNote">Anterior</button><button type="button" class="btn btn-primary" id="nextNote">Salvar e próxima</button></div>
+        <div id="noteSummary" class="note-summary"></div><div id="hiddenNotes"></div>
+      </section>
+
+      <label class="note-field">Arquivos XML<input type="file" name="xml" id="xmlFiles" accept=".xml" multiple><small id="xmlCount">Nenhum arquivo selecionado</small></label>
+      <label class="note-field">Ordens de compra<input type="file" name="oc" id="ocFiles" accept=".pdf,.xml,.xlsx,.xls,.doc,.docx" multiple><small id="ocCount">Nenhum arquivo selecionado</small></label>
+      <label class="full">Observação<span id="observacaoObrigatoria"></span><textarea name="observacao" id="observacao" rows="3" maxlength="1000"></textarea></label>
+    </div>
+    <div id="xmlPreview" class="xml-preview hidden"></div><div id="suggestion" class="suggestion hidden"></div>
+    <div class="dialog-actions"><button type="button" class="btn btn-light close">Cancelar</button><button class="btn btn-primary" type="submit">Salvar agendamento</button></div>
+  </form>
 </dialog>
 
-<dialog id="detailDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">DETALHES</p><h2>Agendamento</h2></div><button type="button" class="icon-btn close-detail">×</button></div><div id="detailContent"></div><div class="dialog-actions"><button class="btn btn-danger" id="deleteAppointment">Excluir</button><button class="btn btn-light close-detail">Fechar</button></div></div></dialog>
+<dialog id="detailDialog"><div class="dialog-shell">
+  <div class="dialog-head"><div><p class="eyebrow">DETALHES</p><h2>Agendamento</h2></div><button type="button" class="icon-btn close-detail">×</button></div>
+  <div id="detailContent"></div>
+  <form id="appendFilesForm" class="append-files-form" enctype="multipart/form-data"><h3>Adicionar documentos</h3><div class="form-grid"><label>XMLs adicionais<input type="file" name="xml" accept=".xml" multiple></label><label>OCs adicionais<input type="file" name="oc" accept=".pdf,.xml,.xlsx,.xls,.doc,.docx" multiple></label></div><button class="btn btn-soft" type="submit">Adicionar documentos</button></form>
+  <div class="dialog-actions"><button type="button" class="btn btn-light" id="printAppointment">Imprimir</button><button type="button" class="btn btn-light" id="editAppointment">Editar</button><button type="button" class="btn btn-danger" id="deleteAppointment">Excluir</button><button type="button" class="btn btn-light close-detail">Fechar</button></div>
+</div></dialog>
+
+<dialog id="suppliersDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">FORNECEDORES</p><h2>Perfis de fornecedores</h2></div><button type="button" class="icon-btn close-suppliers">×</button></div><input type="text" id="supplierSearch" placeholder="Pesquisar por CNPJ ou razão social"><div id="suppliersList" class="suppliers-list"></div></div></dialog>
+<dialog id="supplierProfileDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">PERFIL</p><h2 id="supplierProfileTitle">Fornecedor</h2></div><button type="button" class="icon-btn close-supplier-profile">×</button></div><div id="supplierProfileContent"></div></div></dialog>
 
 <dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="format-picker"><strong>Formato</strong><label><input type="radio" name="formato" value="csv" checked> CSV para Excel</label><label><input type="radio" name="formato" value="json"> JSON estruturado</label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
+
 <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.js"></script>
-<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="/static/js/app.js"></script>
 </body>
 </html>

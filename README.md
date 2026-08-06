@@ -1,22 +1,31 @@
 # Agenda Corporativa de Recebimento
 
-Aplicação Flask + SQLite para agendamento de notas, calendário, anexos XML/OC, indicadores, equalização semanal e relatório CSV.
+Aplicação web para planejamento de recebimentos, agendamento de notas fiscais, equalização semanal e controle de anexos.
 
-## Executar no Windows
+## Funcionalidades
 
-```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-py -m pip install -r requirements.txt
-py app.py
-```
+- Calendário mensal e semanal
+- Agendamento de várias notas
+- Volume individual por nota
+- Múltiplos anexos XML
+- Múltiplas ordens de compra
+- Outros tipos de agendamento
+- Equalização da carga semanal
+- Indicadores operacionais
+- Exportação CSV
+- Exportação JSON
+- Banco SQLite
+- Interface responsiva
 
-Abra `http://127.0.0.1:5000`.
+## Tecnologias
 
-Para uso em rede local:
+- Python
+- Flask
+- SQLite
+- HTML5
+- CSS3
+- JavaScript
+- FullCalendar
+- Waitress
 
-```powershell
-py start_server.py
-```
-
-Acesse pelo IP do computador servidor na porta 5000. Configure o Firewall do Windows e use HTTPS/autenticação antes de uso produtivo.
+## Instalação
