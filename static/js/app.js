@@ -126,6 +126,21 @@ function openEdit(item) {
   currentNote = 0; toggleType(); renderWizard(); detailDialog.close(); formDialog.showModal();
 }
 
+async function loadOccupancy(reference) {
+  const response = await fetch(`/api/ocupacao-horarios?data=${reference}`);
+  if (!response.ok) return;
+  const slots = await response.json();
+  $("#scheduleOccupancy").innerHTML = slots.map(slot => `<button type="button" class="slot ${slot.ocupado ? "occupied" : "available"}" data-start="${slot.inicio}" data-end="${slot.fim}"><strong>${slot.inicio}–${slot.fim}</strong><span>${slot.ocupado ? `${slot.notas} nota(s)` : "Disponível"}</span></button>`).join("");
+  document.querySelectorAll(".slot.available").forEach(slot => slot.onclick = () => { $("#horaAgendada").value = slot.dataset.start; $("#horarioFim").value = slot.dataset.end; });
+}
+
+async function loadRanking(reference) {
+  const response = await fetch(`/api/ranking-fornecedores?data=${reference}`);
+  if (!response.ok) return;
+  const ranking = await response.json();
+  $("#supplierRanking").innerHTML = ranking.length ? ranking.map(item => `<div class="ranking-row"><strong>${item.posicao}. ${escapeHtml(item.fornecedor)}</strong><span>${item.notas} notas · ${item.volumes} volumes</span></div>`).join("") : '<p class="empty">Sem dados no mês.</p>';
+}
+
 async function loadIndicators(reference) {
   const response = await fetch(`/api/indicadores?data=${reference}`);
   if (!response.ok) return;
@@ -134,6 +149,7 @@ async function loadIndicators(reference) {
   $("#kpiNotas").textContent = data.semana.notas; $("#kpiMedia").textContent = data.semana.media_notas_dia_util.toLocaleString("pt-BR");
   $("#kpiAgendamentos").textContent = data.semana.agendamentos; $("#kpiVolumes").textContent = data.semana.volumes;
   $("#kpiNotasMes").textContent = data.mes.notas; $("#kpiVolumesMes").textContent = data.mes.volumes; $("#kpiAgendamentosMes").textContent = data.mes.agendamentos; $("#kpiMesPeriodo").textContent = `Mês ${data.mes.periodo}`;
+  await Promise.all([loadOccupancy(reference), loadRanking(reference)]);
   $("#weekCards").innerHTML = data.semana.carga_semana.map(item => `<div class="day-card"><div><strong>${item.dia}</strong><span>${brDate(item.data)} · ${item.agendamentos} agendamento(s)</span></div><div class="load-pill ${item.notas > 100 ? "high" : ""}">${item.notas} nota(s)</div></div>`).join("");
 }
 
@@ -143,7 +159,7 @@ function showDetail(event) {
   selectedId = event.id; selectedData = event.extendedProps;
   const p = selectedData; const other = p.tipo_agendamento === "outro";
   const rows = other ? "" : (p.notas || []).map((note, i) => `<div class="detail-item"><span>Nota ${i + 1}</span><strong>${escapeHtml(note.numero_nota)} · ${note.volumes} volume(s)</strong><small>OC: ${note.tem_oc ? escapeHtml(note.ordem_compra || "Sim") : "Não identificada"}</small></div>`).join("");
-  $("#detailContent").innerHTML = `<div class="detail-grid"><div class="detail-item"><span>Data</span><strong>${brDate(p.data_agendada)}</strong></div><div class="detail-item"><span>Hora</span><strong>${escapeHtml(p.hora_agendada || p.horario_inicio || "-")}</strong></div><div class="detail-item"><span>Status</span><strong>${escapeHtml(p.status || "agendado")}</strong></div><div class="detail-item"><span>Tipo</span><strong>${other ? "Outro agendamento" : "Recebimento"}</strong></div>${other ? "" : `<div class="detail-item full"><span>Fornecedor</span><strong>${escapeHtml(p.fornecedor)}</strong><small>${escapeHtml(p.fornecedor_cnpj_formatado || "")}</small></div>${rows}`}<div class="detail-item full"><span>XMLs</span><strong class="file-list">${fileLinks(p.xml_arquivos)}</strong></div><div class="detail-item full"><span>Ordens de compra</span><strong class="file-list">${fileLinks(p.oc_arquivos)}</strong></div><div class="detail-item full"><span>Observação</span><strong>${escapeHtml(p.observacao || "Sem observação")}</strong></div></div>`;
+  $("#detailContent").innerHTML = `<div class="detail-grid"><div class="detail-item"><span>Data</span><strong>${brDate(p.data_agendada)}</strong></div><div class="detail-item"><span>Hora</span><strong>${escapeHtml(p.hora_agendada || p.horario_inicio || "-")}</strong></div><div class="detail-item"><span>Status</span><strong>${escapeHtml(p.status || "agendado")}</strong></div><div class="detail-item"><span>Tipo</span><strong>${other ? "Outro agendamento" : "Recebimento"}</strong></div>${other ? "" : `<div class="detail-item full"><span>Fornecedor</span><strong>${escapeHtml(p.fornecedor)}</strong><small>${escapeHtml(p.fornecedor_cnpj_formatado || "")}</small></div>${rows}`}<div class="detail-item full"><span>XMLs</span><strong class="file-list">${fileLinks(p.xml_arquivos)}</strong></div><div class="detail-item full"><span>Ordens de compra e PDFs</span><strong class="file-list">${fileLinks(p.oc_arquivos)}</strong></div><div class="detail-item full"><span>Observação</span><strong>${escapeHtml(p.observacao || "Sem observação")}</strong></div></div>`;
   detailDialog.showModal();
 }
 
@@ -191,7 +207,7 @@ $("#editAppointment").onclick = () => selectedData && openEdit(selectedData); $(
 $("#openForm").onclick = () => openNew(); $("#openReport").onclick = () => reportDialog.showModal();
 $("#openSuppliers").onclick = async () => { await loadSuppliers(); suppliersDialog.showModal(); };
 $("#supplierSearch").oninput = event => { const term = event.target.value.toLowerCase().replace(/\D/g, ""); const raw = event.target.value.toLowerCase(); renderSuppliers(suppliersCache.filter(item => item.razao_social.toLowerCase().includes(raw) || item.cnpj.includes(term))); };
-$("#reportForm").onsubmit = event => { event.preventDefault(); const data = new FormData(event.target); const format = data.get("formato") || "csv"; data.delete("formato"); window.location.assign(`/relatorio.${format}?${new URLSearchParams(data)}`); reportDialog.close(); };
+$("#reportForm").onsubmit = event => { event.preventDefault(); const data = new FormData(event.target); const format = data.get("formato") || "csv"; data.delete("formato"); const route = format === "nivelamento" ? "/relatorio.nivelamento.csv" : format === "excecoes" ? "/relatorio.excecoes.csv" : `/relatorio.${format}`; window.location.assign(`${route}?${new URLSearchParams(data)}`); reportDialog.close(); };
 document.querySelectorAll(".close").forEach(button => button.onclick = () => formDialog.close());
 document.querySelectorAll(".close-detail").forEach(button => button.onclick = () => detailDialog.close());
 document.querySelectorAll(".close-report").forEach(button => button.onclick = () => reportDialog.close());
@@ -202,11 +218,27 @@ document.addEventListener("DOMContentLoaded", () => {
   renderWizard();
   if (typeof FullCalendar === "undefined") { document.querySelector("#calendar").innerHTML = '<div class="message error">FullCalendar não carregou. Verifique o acesso ao CDN.</div>'; return; }
   calendar = new FullCalendar.Calendar($("#calendar"), {
+    editable: true, eventStartEditable: true, eventDurationEditable: true,
     locale: "pt-br", initialView: "dayGridMonth", height: "auto", firstDay: 1, dayMaxEvents: 3,
     headerToolbar: { left: "prev,next today", center: "title", right: "dayGridMonth,timeGridWeek" },
     buttonText: { today: "Hoje", month: "Mês", week: "Semana" }, dayHeaderFormat: { weekday: "long" },
     allDaySlot: false, slotMinTime: "07:00:00", slotMaxTime: "19:00:00", slotDuration: "01:00:00",
-    events: "/api/agendamentos", dateClick: info => openNew(info.dateStr), eventClick: info => showDetail(info.event),
+    events: "/api/agendamentos",
+    eventDrop: async info => {
+      const start = info.event.start;
+      const end = info.event.end || new Date(start.getTime() + 3600000);
+      const payload = { data_agendada: start.toLocaleDateString("sv-SE"), horario_inicio: start.toTimeString().slice(0,5), horario_fim: end.toTimeString().slice(0,5) };
+      const response = await fetch(`/api/agendamentos/${info.event.id}/reagendar`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+      const result = await response.json();
+      if (!response.ok) { info.revert(); alert(result.mensagem); } else { loadIndicators(payload.data_agendada); }
+    },
+    eventResize: async info => {
+      const start = info.event.start, end = info.event.end;
+      const payload = { data_agendada: start.toLocaleDateString("sv-SE"), horario_inicio: start.toTimeString().slice(0,5), horario_fim: end.toTimeString().slice(0,5) };
+      const response = await fetch(`/api/agendamentos/${info.event.id}/reagendar`, { method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
+      const result = await response.json(); if (!response.ok) { info.revert(); alert(result.mensagem); }
+    },
+    dateClick: info => openNew(info.dateStr), eventClick: info => showDetail(info.event),
     datesSet: info => loadIndicators(info.view.currentStart.toISOString().slice(0, 10))
   });
   calendar.render();

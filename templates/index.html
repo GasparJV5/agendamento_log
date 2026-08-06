@@ -42,7 +42,7 @@
   <section class="workspace">
     <article class="panel calendar-panel"><div id="calendar"></div></article>
     <aside class="panel week-panel">
-      <p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div>
+      <p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div><h3>Ocupação por horário</h3><div id="scheduleOccupancy" class="slot-grid"></div><h3>Ranking mensal</h3><div id="supplierRanking" class="ranking-list"></div>
       <div class="tip"><strong>Dica de equalização</strong><p>O sistema busca manter até 100 notas por dia e permite inclusão controlada até 120 notas.</p></div>
     </aside>
   </section>
@@ -92,7 +92,7 @@
 <dialog id="suppliersDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">FORNECEDORES</p><h2>Perfis de fornecedores</h2></div><button type="button" class="icon-btn close-suppliers">×</button></div><input type="text" id="supplierSearch" placeholder="Pesquisar por CNPJ ou razão social"><div id="suppliersList" class="suppliers-list"></div></div></dialog>
 <dialog id="supplierProfileDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">PERFIL</p><h2 id="supplierProfileTitle">Fornecedor</h2></div><button type="button" class="icon-btn close-supplier-profile">×</button></div><div id="supplierProfileContent"></div></div></dialog>
 
-<dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="format-picker"><strong>Formato</strong><label><input type="radio" name="formato" value="csv" checked> CSV para Excel</label><label><input type="radio" name="formato" value="json"> JSON estruturado</label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
+<dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="format-picker"><strong>Formato</strong><label><input type="radio" name="formato" value="csv" checked> CSV para Excel</label><label><input type="radio" name="formato" value="json"> JSON estruturado</label><label><input type="radio" name="formato" value="nivelamento"> Nivelamento semanal</label><label><input type="radio" name="formato" value="excecoes"> Exceções</label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.js"></script>
 <script src="/static/js/app.js"></script>

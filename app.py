@@ -121,6 +121,9 @@ def init_db() -> None:
             "horario_inicio": "TEXT",
             "horario_fim": "TEXT",
             "atualizado_em": "TEXT",
+            "reativado_em": "TEXT",
+            "motivo_reativacao": "TEXT",
+            "reagendamentos": "INTEGER NOT NULL DEFAULT 0",
         }
 
         for column, definition in migrations.items():
@@ -181,22 +184,46 @@ def normalize_time(value: str | None) -> str | None:
     raise ValueError("Informe uma hora válida no formato HH:MM.")
 
 
-def resolve_schedule_time() -> tuple[str | None, str | None, str | None]:
-    hora = normalize_time(request.form.get("hora_agendada"))
-    inicio = normalize_time(request.form.get("horario_inicio"))
+def resolve_schedule_time() -> tuple[str, str, str]:
+    """Usa horario_inicio/horario_fim como fonte oficial; hora_agendada fica compatível."""
+    inicio = normalize_time(request.form.get("horario_inicio") or request.form.get("hora_agendada"))
     fim = normalize_time(request.form.get("horario_fim"))
+    if not inicio:
+        raise ValueError("Informe o horário inicial.")
+    if not fim:
+        fim = (datetime.strptime(inicio, "%H:%M") + timedelta(hours=1)).strftime("%H:%M")
+    if fim <= inicio:
+        raise ValueError("O horário final deve ser posterior ao horário inicial.")
+    return inicio, inicio, fim
 
-    if hora and not inicio:
-        inicio = hora
-    if inicio and not hora:
-        hora = inicio
-    if inicio and not fim:
-        try:
-            start_dt = datetime.strptime(inicio, "%H:%M")
-            fim = (start_dt + timedelta(hours=1)).strftime("%H:%M")
-        except ValueError:
-            fim = DEFAULT_END_TIME
-    return hora, inicio, fim
+
+def validate_schedule_conflict(
+    conn: sqlite3.Connection,
+    scheduled: date,
+    start_time: str,
+    end_time: str,
+    ignore_id: int | None = None,
+) -> None:
+    query = """
+        SELECT id, fornecedor, horario_inicio, horario_fim
+        FROM agendamentos
+        WHERE data_agendada = ?
+          AND COALESCE(status, 'agendado') <> 'cancelado'
+          AND horario_inicio IS NOT NULL
+          AND horario_fim IS NOT NULL
+          AND horario_inicio < ?
+          AND horario_fim > ?
+    """
+    params: list[Any] = [scheduled.isoformat(), end_time, start_time]
+    if ignore_id is not None:
+        query += " AND id <> ?"
+        params.append(ignore_id)
+    conflict = conn.execute(query, params).fetchone()
+    if conflict:
+        raise ValueError(
+            f"Conflito com o agendamento #{conflict['id']} "
+            f"({conflict['horario_inicio']} às {conflict['horario_fim']})."
+        )
 
 
 def month_bounds(reference: date) -> tuple[date, date]:
@@ -887,7 +914,13 @@ def create_appointment():
                 created_ids: list[int] = []
 
                 with get_db() as conn:
-                    for group in groups.values():
+                    slot_start = horario_inicio
+                    slot_end = horario_fim
+                    for group_index, group in enumerate(groups.values()):
+                        if group_index:
+                            slot_start = slot_end
+                            slot_end = (datetime.strptime(slot_start, "%H:%M") + timedelta(hours=1)).strftime("%H:%M")
+                        validate_schedule_conflict(conn, scheduled, slot_start, slot_end)
                         supplier_id = upsert_supplier(conn, group["cnpj"], group["razao_social"], group["nome_fantasia"])
                         for note in group["notas"]:
                             check_duplicate_invoice(conn, supplier_id, note["numero_nota"], note["serie"], note["chave_acesso"])
@@ -929,7 +962,7 @@ def create_appointment():
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                scheduled.isoformat(), hora_agendada, horario_inicio, horario_fim,
+                                scheduled.isoformat(), slot_start, slot_start, slot_end,
                                 group["razao_social"], notes_payload[0]["numero_nota"], len(notes_payload),
                                 sum(int(note["volumes"] or 0) for note in notes_payload), observation,
                                 first_xml.get("nome"), first_xml.get("path"), first_oc.get("nome"), first_oc.get("path"),
@@ -981,6 +1014,7 @@ def create_appointment():
             saved_ocs = save_uploads(oc_files, "oc", scheduled)
             first_oc = saved_ocs[0] if saved_ocs else {}
             with get_db() as conn:
+                validate_schedule_conflict(conn, scheduled, horario_inicio, horario_fim)
                 cursor = conn.execute(
                     """
                     INSERT INTO agendamentos (
@@ -1009,6 +1043,7 @@ def create_appointment():
             saved_ocs = save_uploads(oc_files, "oc", scheduled)
             first_oc = saved_ocs[0] if saved_ocs else {}
             with get_db() as conn:
+                validate_schedule_conflict(conn, scheduled, horario_inicio, horario_fim)
                 cursor = conn.execute(
                     """
                     INSERT INTO agendamentos (
@@ -1048,6 +1083,8 @@ def update_appointment(appointment_id: int):
             row = conn.execute("SELECT * FROM agendamentos WHERE id = ?", (appointment_id,)).fetchone()
             if not row:
                 return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
+
+            validate_schedule_conflict(conn, scheduled, horario_inicio, horario_fim, appointment_id)
 
             if row["tipo_agendamento"] == "outro":
                 conn.execute(
@@ -1288,6 +1325,151 @@ def supplier_profile(supplier_id: int):
     })
 
 
+
+@app.get("/api/ocupacao-horarios")
+def schedule_occupancy():
+    target = parse_date(request.args.get("data", date.today().isoformat()))
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT id, fornecedor, horario_inicio, horario_fim, quantidade_notas, status
+            FROM agendamentos
+            WHERE data_agendada = ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
+              AND horario_inicio IS NOT NULL AND horario_fim IS NOT NULL
+            ORDER BY horario_inicio
+        """, (target.isoformat(),)).fetchall()
+    slots = []
+    cursor = datetime.combine(target, datetime.min.time()).replace(hour=7)
+    limit = cursor.replace(hour=19)
+    while cursor < limit:
+        slot_end = cursor + timedelta(hours=1)
+        start_value, end_value = cursor.strftime("%H:%M"), slot_end.strftime("%H:%M")
+        conflicts = [row for row in rows if row["horario_inicio"] < end_value and row["horario_fim"] > start_value]
+        slots.append({
+            "inicio": start_value, "fim": end_value, "ocupado": bool(conflicts),
+            "agendamentos": len(conflicts),
+            "notas": sum(int(row["quantidade_notas"] or 0) for row in conflicts),
+            "itens": [{"id": row["id"], "fornecedor": row["fornecedor"]} for row in conflicts],
+        })
+        cursor = slot_end
+    return jsonify(slots)
+
+
+@app.patch("/api/agendamentos/<int:appointment_id>/reagendar")
+def reschedule_appointment(appointment_id: int):
+    try:
+        payload = request.get_json(silent=True) or {}
+        scheduled = parse_date(payload.get("data_agendada", ""))
+        start_time = normalize_time(payload.get("horario_inicio"))
+        end_time = normalize_time(payload.get("horario_fim"))
+        if not start_time:
+            raise ValueError("Informe o horário inicial.")
+        if not end_time:
+            end_time = (datetime.strptime(start_time, "%H:%M") + timedelta(hours=1)).strftime("%H:%M")
+        if end_time <= start_time:
+            raise ValueError("O horário final deve ser posterior ao horário inicial.")
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM agendamentos WHERE id = ?", (appointment_id,)).fetchone()
+            if not row:
+                return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
+            validate_schedule_conflict(conn, scheduled, start_time, end_time, appointment_id)
+            if scheduled != parse_date(row["data_agendada"]):
+                validate_capacity_or_raise(scheduled, int(row["quantidade_notas"] or 1))
+            conn.execute("""
+                UPDATE agendamentos
+                   SET data_agendada=?, hora_agendada=?, horario_inicio=?, horario_fim=?,
+                       status='agendado', reagendamentos=COALESCE(reagendamentos,0)+1,
+                       atualizado_em=?
+                 WHERE id=?
+            """, (scheduled.isoformat(), start_time, start_time, end_time,
+                  datetime.now().isoformat(timespec="seconds"), appointment_id))
+        return jsonify({"ok": True, "mensagem": "Agendamento reagendado."})
+    except ValueError as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+
+
+@app.patch("/api/agendamentos/<int:appointment_id>/reativar")
+def reactivate_appointment(appointment_id: int):
+    try:
+        payload = request.get_json(silent=True) or {}
+        reason = str(payload.get("motivo", "")).strip()
+        if not reason:
+            raise ValueError("Informe o motivo da reativação.")
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM agendamentos WHERE id=?", (appointment_id,)).fetchone()
+            if not row:
+                return jsonify({"ok": False, "mensagem": "Agendamento não encontrado."}), 404
+            if row["status"] not in ("cancelado", "recebido_parcial"):
+                raise ValueError("Somente agendamentos cancelados ou parciais podem ser reativados.")
+            validate_schedule_conflict(conn, parse_date(row["data_agendada"]), row["horario_inicio"], row["horario_fim"], appointment_id)
+            conn.execute("""
+                UPDATE agendamentos SET status='agendado', reativado_em=?, motivo_reativacao=?, atualizado_em=? WHERE id=?
+            """, (datetime.now().isoformat(timespec="seconds"), reason,
+                  datetime.now().isoformat(timespec="seconds"), appointment_id))
+        return jsonify({"ok": True, "mensagem": "Processo reativado."})
+    except ValueError as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+
+
+@app.get("/api/ranking-fornecedores")
+def supplier_ranking():
+    reference = parse_date(request.args.get("data", date.today().isoformat()))
+    start, end = month_bounds(reference)
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT fornecedor_id, fornecedor, fornecedor_cnpj,
+                   COUNT(*) agendamentos,
+                   COALESCE(SUM(quantidade_notas),0) notas,
+                   COALESCE(SUM(volumes),0) volumes
+            FROM agendamentos
+            WHERE data_agendada >= ? AND data_agendada < ?
+              AND tipo_agendamento='notas' AND COALESCE(status,'agendado') <> 'cancelado'
+            GROUP BY fornecedor_id, fornecedor, fornecedor_cnpj
+            ORDER BY notas DESC, volumes DESC LIMIT 10
+        """, (start.isoformat(), end.isoformat())).fetchall()
+    return jsonify([{
+        "posicao": i + 1, "fornecedor_id": row["fornecedor_id"],
+        "fornecedor": row["fornecedor"], "cnpj": format_cnpj(row["fornecedor_cnpj"]),
+        "agendamentos": int(row["agendamentos"]), "notas": int(row["notas"]),
+        "volumes": int(row["volumes"]),
+    } for i, row in enumerate(rows)])
+
+
+@app.get("/api/nivelamento-semanal")
+def weekly_leveling():
+    reference = parse_date(request.args.get("data", date.today().isoformat()))
+    loads = daily_loads(reference)
+    values = [item["notas"] for item in loads]
+    average = sum(values) / len(values) if values else 0
+    mean_deviation = sum(abs(value-average) for value in values) / len(values) if values else 0
+    return jsonify({
+        "meta_diaria": DAILY_TARGET, "limite_diario": DAILY_LIMIT,
+        "media": round(average, 1), "desvio_medio": round(mean_deviation, 1),
+        "nivelamento": round(max(0, 100 - mean_deviation), 1),
+        "dias": [{**item, "ocupacao_percentual": round(item["notas"] / DAILY_TARGET * 100, 1),
+                  "excesso": max(0, item["notas"] - DAILY_TARGET)} for item in loads],
+    })
+
+
+@app.get("/api/validar-duplicidade")
+def validate_duplicate_api():
+    key = re.sub(r"\D", "", request.args.get("chave", ""))
+    if not key:
+        return jsonify({"duplicado": False})
+    with get_db() as conn:
+        row = conn.execute("""
+            SELECT ag.id, ag.status, ag.data_agendada, ag.horario_inicio, ag.fornecedor
+            FROM notas_fiscais nf JOIN agendamentos ag ON ag.id=nf.agendamento_id
+            WHERE nf.chave_acesso=? LIMIT 1
+        """, (key,)).fetchone()
+    if not row:
+        return jsonify({"duplicado": False})
+    return jsonify({"duplicado": True, "agendamento_id": row["id"], "status": row["status"],
+                    "data_agendada": row["data_agendada"], "horario_inicio": row["horario_inicio"],
+                    "fornecedor": row["fornecedor"],
+                    "pode_reativar": row["status"] in ("cancelado", "recebido_parcial")})
+
+
 @app.get("/uploads/<path:filename>")
 def uploaded_file(filename: str):
     return send_from_directory(app.config["UPLOAD_FOLDER"], filename, as_attachment=True)
@@ -1387,6 +1569,42 @@ def report_json():
         mimetype="application/json",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+
+@app.get("/relatorio.nivelamento.csv")
+def report_leveling_csv():
+    reference = parse_date(request.args.get("data", date.today().isoformat()))
+    loads = daily_loads(reference)
+    output = io.StringIO(); output.write("\ufeff")
+    writer = csv.writer(output, delimiter=";")
+    writer.writerow(["NIVELAMENTO SEMANAL DE RECEBIMENTOS"])
+    writer.writerow(["Gerado em", datetime.now().strftime("%d/%m/%Y %H:%M")])
+    writer.writerow([])
+    writer.writerow(["Dia", "Data", "Meta", "Limite", "Notas", "Ocupação %", "Excesso", "Agendamentos"])
+    for item in loads:
+        writer.writerow([item["dia"], item["data"], DAILY_TARGET, DAILY_LIMIT, item["notas"],
+                         round(item["notas"] / DAILY_TARGET * 100, 1), max(0, item["notas"]-DAILY_TARGET), item["agendamentos"]])
+    return Response(output.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="nivelamento_semanal.csv"'})
+
+
+@app.get("/relatorio.excecoes.csv")
+def report_exceptions_csv():
+    items = report_items(); output = io.StringIO(); output.write("\ufeff")
+    writer = csv.writer(output, delimiter=";")
+    writer.writerow(["RELATÓRIO DE EXCEÇÕES"])
+    writer.writerow(["Agendamento", "Data", "Hora", "Fornecedor", "Nota", "Exceção", "Status"])
+    for item in items:
+        for note in item["notas"]:
+            exceptions = []
+            if not note.get("tem_oc"): exceptions.append("XML sem OC")
+            if not note.get("volumes"): exceptions.append("Volume não identificado/zero")
+            for exception in exceptions:
+                writer.writerow([item["id"], item["data_agendada"], item["horario_inicio"] or "",
+                                 item["fornecedor"] or "", note.get("numero_nota", ""), exception, item["status"]])
+    return Response(output.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="excecoes_recebimento.csv"'})
 
 
 @app.errorhandler(413)
