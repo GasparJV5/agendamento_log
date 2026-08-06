@@ -6,6 +6,9 @@ let selectedData = null;
 let notes = [{ numero_nota: "", volumes: 0 }];
 let currentNote = 0;
 let suppliersCache = [];
+let selectedCalendarDate = new Date().toLocaleDateString("sv-SE");
+let pendingSupplierGroups = [];
+let processedSupplierCnpjs = [];
 
 const $ = selector => document.querySelector(selector);
 const form = $("#appointmentForm");
@@ -18,6 +21,22 @@ const supplierProfileDialog = $("#supplierProfileDialog");
 const escapeHtml = value => String(value ?? "").replace(/[&<>'"]/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
 const brDate = value => value ? new Date(`${value}T12:00:00`).toLocaleDateString("pt-BR") : "-";
 const filePath = value => String(value ?? "").split("/").map(encodeURIComponent).join("/");
+
+
+function updateFixedEnd() {
+  const start = $("#horarioInicio").value;
+  if (!start) { $("#horarioFim").value = ""; return; }
+  const hour = Number(start.slice(0,2)) + 1;
+  $("#horarioFim").value = `${String(hour).padStart(2,"0")}:00`;
+}
+
+function chooseSupplierGroup(group) {
+  $("#selectedSupplierCnpj").value = group.cnpj;
+  $("#fornecedor").value = group.razao_social;
+  notes = group.notas.map(note => ({numero_nota:String(note.numero_nota), volumes:Number(note.volumes||0), volumes_identificados:Boolean(note.volumes_identificados)}));
+  $("#quantidadeNotas").value = notes.length;
+  currentNote = 0; renderWizard();
+}
 
 function setMessage(text, type) { $("#message").textContent = text; $("#message").className = `message ${type}`; }
 function hideMessage() { $("#message").className = "message hidden"; }
@@ -37,7 +56,7 @@ function renderWizard() {
   const note = notes[currentNote] || { numero_nota: "", volumes: 0 };
   $("#wizardTitle").textContent = `Nota ${currentNote + 1} de ${total}`;
   $("#currentNoteNumber").value = note.numero_nota;
-  $("#currentNoteVolumes").value = note.volumes;
+  $("#currentNoteVolumes").value = String(Number(note.volumes || 0));
   const completed = notes.filter(item => item.numero_nota.trim()).length;
   const percent = Math.round((completed / total) * 100);
   $("#wizardProgress").textContent = `${percent}% concluído`;
@@ -93,18 +112,36 @@ async function previewXmls() {
   const response = await fetch("/api/xml/pre-analise", { method: "POST", body });
   const result = await response.json();
   if (!response.ok) { $("#xmlPreview").innerHTML = `<strong>Erro na leitura dos XMLs</strong><p>${escapeHtml(result.mensagem)}</p>`; $("#xmlPreview").className = "xml-preview error"; return; }
-  notes = result.grupos.flatMap(group => group.notas.map(note => ({ numero_nota: note.numero_nota, volumes: note.volumes || 0 })));
-  if (!notes.length) notes = [{ numero_nota: "", volumes: 0 }];
+  notes = result.grupos.flatMap(group => group.notas.map(note => ({
+    numero_nota: String(note.numero_nota || "").trim(),
+    volumes: Number.isFinite(Number(note.volumes)) ? Number(note.volumes) : 0,
+    volumes_identificados: Boolean(note.volumes_identificados)
+  })));
+
+  if (!notes.length) notes = [{ numero_nota: "", volumes: 0, volumes_identificados: false }];
+
   $("#quantidadeNotas").value = notes.length;
-  if (result.grupos.length === 1) $("#fornecedor").value = result.grupos[0].razao_social;
-  currentNote = 0; renderWizard(); checkSuggestion();
-  $("#xmlPreview").innerHTML = `<strong>Pré-análise dos XMLs</strong><p>${result.total_fornecedores} fornecedor(es) e ${result.total_notas} nota(s) identificados.</p><div class="xml-groups">${result.grupos.map(group => `<div class="xml-group-card"><strong>${escapeHtml(group.razao_social)}</strong><span>CNPJ: ${escapeHtml(group.cnpj_formatado || group.cnpj)}</span><span>${group.notas.length} nota(s) · ${group.total_volumes} volume(s)</span><span class="${group.xml_sem_oc.length ? "warn" : "ok"}">${group.xml_sem_oc.length ? `${group.xml_sem_oc.length} XML sem OC` : "OC identificada"}</span></div>`).join("")}</div>`;
+  pendingSupplierGroups = result.grupos;
+  if (result.grupos.length === 1) {
+    chooseSupplierGroup(result.grupos[0]);
+  } else {
+    $("#xmlPreview").className = "xml-preview";
+  }
+
+  currentNote = 0;
+  renderWizard();
+  $("#currentNoteVolumes").value = String(notes[0].volumes ?? 0);
+  checkSuggestion();
+  $("#xmlPreview").innerHTML = `<strong>Pré-análise dos XMLs</strong><p>${result.total_fornecedores} fornecedor(es)${result.total_fornecedores > 1 ? " encontrados. Escolha qual agendar primeiro." : ""}</p><div class="supplier-choice">${result.grupos.map(group => `<button type="button" class="supplier-choice-btn" data-cnpj="${group.cnpj}">${escapeHtml(group.razao_social)} · ${group.notas.length} NF</button>`).join("")}</div><p>${result.total_fornecedores} fornecedor(es) e ${result.total_notas} nota(s) identificados.</p><div class="xml-groups">${result.grupos.map(group => `<div class="xml-group-card"><strong>${escapeHtml(group.razao_social)}</strong><span>CNPJ: ${escapeHtml(group.cnpj_formatado || group.cnpj)}</span><span>${group.notas.length} nota(s) · ${group.total_volumes} volume(s)</span><div class="xml-note-list">${group.notas.map(note => `<span class="xml-note-row">NF ${escapeHtml(note.numero_nota)}: <strong>${Number(note.volumes || 0)} volume(s)</strong>${note.volumes_identificados ? "" : ' <em class="warn">volume não informado no XML</em>'}${note.tem_oc ? "" : ' <em class="warn">sem OC</em>'}</span>`).join("")}</div><span class="${group.xml_sem_oc.length ? "warn" : "ok"}">${group.xml_sem_oc.length ? `${group.xml_sem_oc.length} XML sem OC` : "OC identificada"}</span></div>`).join("")}</div>`;
   $("#xmlPreview").className = "xml-preview";
+  document.querySelectorAll(".supplier-choice-btn").forEach(button => button.onclick = () => { const group=result.grupos.find(item => item.cnpj===button.dataset.cnpj); chooseSupplierGroup(group); document.querySelectorAll(".supplier-choice-btn").forEach(el=>el.classList.remove("active")); button.classList.add("active"); });
 }
 
-function resetForm() {
+function resetForm(keepBatch = false) {
   form.reset(); hideMessage();
-  $("#editingId").value = ""; $("#formTitle").textContent = "Novo agendamento";
+  if (!keepBatch) { processedSupplierCnpjs = []; pendingSupplierGroups = []; }
+  $("#processedSupplierCnpjs").value = JSON.stringify(processedSupplierCnpjs);
+  $("#editingId").value = ""; $("#selectedSupplierCnpj").value = ""; $("#formTitle").textContent = "Novo agendamento";
   $("#statusAgendamento").value = "agendado"; $("#xmlCount").textContent = "Nenhum arquivo selecionado"; $("#ocCount").textContent = "Nenhum arquivo selecionado";
   $("#xmlPreview").classList.add("hidden"); notes = [{ numero_nota: "", volumes: 0 }]; currentNote = 0; $("#quantidadeNotas").value = 1;
 }
@@ -112,14 +149,14 @@ function resetForm() {
 function openNew(dateString) {
   resetForm();
   $("#dataAgendada").value = dateString || new Date().toISOString().slice(0, 10);
-  $("#horaAgendada").value = "08:00";
+  $("#horarioInicio").value = ""; updateFixedEnd();
   toggleType(); formDialog.showModal();
 }
 
 function openEdit(item) {
   resetForm();
   $("#editingId").value = item.id; $("#formTitle").textContent = `Editar agendamento #${item.id}`;
-  $("#dataAgendada").value = item.data_agendada; $("#horaAgendada").value = item.hora_agendada || item.horario_inicio || "08:00";
+  $("#dataAgendada").value = item.data_agendada; $("#horarioInicio").value = item.hora_agendada || item.horario_inicio || "08:00";
   $("#horarioFim").value = item.horario_fim || ""; $("#statusAgendamento").value = item.status || "agendado";
   $("#fornecedor").value = item.fornecedor || ""; $("#observacao").value = item.observacao || ""; $("#outroTipo").checked = item.tipo_agendamento === "outro";
   if (item.tipo_agendamento !== "outro") { notes = (item.notas || []).map(note => ({ numero_nota: note.numero_nota, volumes: note.volumes || 0 })); if (!notes.length) notes = [{ numero_nota: "", volumes: 0 }]; $("#quantidadeNotas").value = notes.length; }
@@ -131,14 +168,15 @@ async function loadOccupancy(reference) {
   if (!response.ok) return;
   const slots = await response.json();
   $("#scheduleOccupancy").innerHTML = slots.map(slot => `<button type="button" class="slot ${slot.ocupado ? "occupied" : "available"}" data-start="${slot.inicio}" data-end="${slot.fim}"><strong>${slot.inicio}–${slot.fim}</strong><span>${slot.ocupado ? `${slot.notas} nota(s)` : "Disponível"}</span></button>`).join("");
-  document.querySelectorAll(".slot.available").forEach(slot => slot.onclick = () => { $("#horaAgendada").value = slot.dataset.start; $("#horarioFim").value = slot.dataset.end; });
+  document.querySelectorAll(".slot.available").forEach(slot => slot.onclick = () => { openNew(selectedCalendarDate); $("#horarioInicio").value = slot.dataset.start; updateFixedEnd(); });
 }
 
 async function loadRanking(reference) {
   const response = await fetch(`/api/ranking-fornecedores?data=${reference}`);
   if (!response.ok) return;
   const ranking = await response.json();
-  $("#supplierRanking").innerHTML = ranking.length ? ranking.map(item => `<div class="ranking-row"><strong>${item.posicao}. ${escapeHtml(item.fornecedor)}</strong><span>${item.notas} notas · ${item.volumes} volumes</span></div>`).join("") : '<p class="empty">Sem dados no mês.</p>';
+  if (!$("#supplierRanking")) return;
+  $("#supplierRanking").innerHTML = ranking.length ? ranking.slice(0,3).map(item => `<div class="ranking-row"><strong>${item.posicao}. ${escapeHtml(item.fornecedor)}</strong><span>${item.notas} notas · ${item.volumes} volumes</span></div>`).join("") : '<p class="empty">Sem dados no mês.</p>';
 }
 
 async function loadIndicators(reference) {
@@ -172,8 +210,28 @@ async function submitForm(event) {
   try {
     const response = await fetch(id ? `/api/agendamentos/${id}` : "/api/agendamentos", { method: id ? "PUT" : "POST", body: new FormData(form) });
     const data = await response.json();
-    if (!response.ok) { setMessage(data.mensagem || "Não foi possível salvar.", "error"); return; }
-    setMessage(data.mensagem, "success"); calendar.refetchEvents(); await loadIndicators($("#dataAgendada").value); setTimeout(() => formDialog.close(), 500);
+    if (!response.ok) {
+      setMessage(data.mensagem || "Não foi possível salvar.", "error");
+      if (data.requer_tratativa_oc) { formDialog.close(); await loadCollections(); document.querySelector(".collection-panel").scrollIntoView({behavior:"smooth"}); }
+      return;
+    }
+    setMessage(data.mensagem, "success"); calendar.refetchEvents(); await loadIndicators($("#dataAgendada").value);
+    processedSupplierCnpjs = Array.isArray(data.cnpjs_processados) ? data.cnpjs_processados : processedSupplierCnpjs;
+    $("#processedSupplierCnpjs").value = JSON.stringify(processedSupplierCnpjs);
+    if (data.ha_fornecedores_pendentes && data.fornecedores_pendentes.length) {
+      pendingSupplierGroups = data.fornecedores_pendentes;
+      const nextGroup = pendingSupplierGroups[0];
+      chooseSupplierGroup(nextGroup);
+      $("#horarioInicio").value = ""; updateFixedEnd();
+      setMessage(`Fornecedor salvo. Agora agende ${nextGroup.razao_social}.`, "success");
+      await loadOccupancy($("#dataAgendada").value);
+    } else {
+      pendingSupplierGroups = [];
+      processedSupplierCnpjs = [];
+      $("#processedSupplierCnpjs").value = "[]";
+      setMessage("Todos os fornecedores foram agendados.", "success");
+      setTimeout(() => formDialog.close(), 500);
+    }
   } catch (error) { console.error(error); setMessage("Falha de comunicação com o servidor.", "error"); }
   finally { button.disabled = false; button.textContent = "Salvar agendamento"; }
 }
@@ -194,10 +252,43 @@ async function openSupplierProfile(id) {
   supplierProfileDialog.showModal();
 }
 
+
+async function loadCollections() {
+  const response = await fetch("/api/tratativas-oc");
+  if (!response.ok) return;
+  const items = await response.json();
+  const pending = items.filter(item => item.status === "pendente");
+  const treated = items.filter(item => item.status === "tratado");
+  $("#collectionKpis").innerHTML = `<span><strong>${pending.length}</strong> aguardando tratativa</span><span><strong>${treated.length}</strong> liberadas</span>`;
+  $("#collectionList").innerHTML = items.length ? items.map(item => `
+    <div class="collection-row treatment-${item.status}" draggable="${item.status === "tratado"}" data-id="${item.id}" data-cnpj="${item.fornecedor_cnpj}">
+      <div><strong>${escapeHtml(item.fornecedor)}</strong><span>NF ${escapeHtml(item.numero_nota)} · ${item.volumes} volume(s) · ${escapeHtml(item.status)}</span>${item.solucao_tipo ? `<small>Solução: ${escapeHtml(item.solucao_tipo)} · ${escapeHtml(item.solucao_detalhe || "")}</small>` : ""}</div>
+      ${item.status === "pendente" ? `<div class="treatment-fields"><select class="solution-type"><option value="">Solução</option><option value="carta_correcao">Carta de Correção</option><option value="ordem_compra">Ordem de Compra</option></select><input class="solution-detail" placeholder="Informe a solução"><input class="solution-owner" placeholder="Responsável"><button type="button" class="btn btn-soft treat-action" data-id="${item.id}">Tratar e liberar</button></div>` : '<span class="drag-hint">Arraste para uma data ou clique em Agendar</span><button type="button" class="btn btn-primary schedule-treatment" data-cnpj="'+item.fornecedor_cnpj+'">Agendar</button>'}
+    </div>`).join("") : '<p class="empty">Nenhuma nota sem OC.</p>';
+
+  document.querySelectorAll(".treat-action").forEach(button => button.onclick = async () => {
+    const row = button.closest(".collection-row");
+    const payload = {solucao_tipo: row.querySelector(".solution-type").value, solucao_detalhe: row.querySelector(".solution-detail").value, responsavel: row.querySelector(".solution-owner").value};
+    const result = await fetch(`/api/tratativas-oc/${button.dataset.id}`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+    const data = await result.json(); alert(data.mensagem); if (result.ok) loadCollections();
+  });
+  document.querySelectorAll(".schedule-treatment").forEach(button => button.onclick = () => {
+    const group = pendingSupplierGroups.find(item => item.cnpj === button.dataset.cnpj);
+    if (!group) { alert("Selecione novamente os XMLs deste fornecedor para agendar."); return; }
+    openNew(selectedCalendarDate); chooseSupplierGroup(group); formDialog.showModal();
+  });
+
+  if (window.FullCalendar && FullCalendar.Draggable) {
+    new FullCalendar.Draggable($("#collectionList"), {itemSelector: '.collection-row[draggable="true"]', eventData: element => ({title: `NF liberada · ${element.dataset.cnpj}`, duration: "01:00"})});
+  }
+}
+
 $("#prepareNotes").onclick = resizeNotes;
 $("#quantidadeNotas").addEventListener("change", resizeNotes);
 $("#nextNote").onclick = () => { if (!saveCurrentNote(true)) return; hideMessage(); if (currentNote < notes.length - 1) currentNote += 1; renderWizard(); };
 $("#previousNote").onclick = () => { saveCurrentNote(); if (currentNote > 0) currentNote -= 1; renderWizard(); };
+$("#horarioInicio").onchange = updateFixedEnd;
+$("#refreshCollections").onclick = loadCollections;
 $("#outroTipo").onchange = toggleType; $("#dataAgendada").onchange = checkSuggestion;
 $("#xmlFiles").onchange = previewXmls; $("#ocFiles").onchange = event => $("#ocCount").textContent = `${event.target.files.length} arquivo(s) selecionado(s)`;
 form.onsubmit = submitForm;
@@ -207,7 +298,9 @@ $("#editAppointment").onclick = () => selectedData && openEdit(selectedData); $(
 $("#openForm").onclick = () => openNew(); $("#openReport").onclick = () => reportDialog.showModal();
 $("#openSuppliers").onclick = async () => { await loadSuppliers(); suppliersDialog.showModal(); };
 $("#supplierSearch").oninput = event => { const term = event.target.value.toLowerCase().replace(/\D/g, ""); const raw = event.target.value.toLowerCase(); renderSuppliers(suppliersCache.filter(item => item.razao_social.toLowerCase().includes(raw) || item.cnpj.includes(term))); };
-$("#reportForm").onsubmit = event => { event.preventDefault(); const data = new FormData(event.target); const format = data.get("formato") || "csv"; data.delete("formato"); const route = format === "nivelamento" ? "/relatorio.nivelamento.csv" : format === "excecoes" ? "/relatorio.excecoes.csv" : `/relatorio.${format}`; window.location.assign(`${route}?${new URLSearchParams(data)}`); reportDialog.close(); };
+$("#reportForm").onsubmit = event => { event.preventDefault(); const data = new FormData(event.target); const format = data.get("formato") || "csv"; data.delete("formato"); const type = data.get("tipo") || "agendamentos"; data.delete("tipo"); data.delete("formato");
+  const routes = {agendamentos:"/relatorio.agendamentos.csv", fornecedores:"/relatorio.fornecedores.csv", ranking:"/relatorio.ranking.csv", nivelamento:"/relatorio.nivelamento.csv", cobrancas:"/relatorio.cobrancas.csv"};
+  window.location.assign(`${routes[type]}?${new URLSearchParams(data)}`); reportDialog.close(); };
 document.querySelectorAll(".close").forEach(button => button.onclick = () => formDialog.close());
 document.querySelectorAll(".close-detail").forEach(button => button.onclick = () => detailDialog.close());
 document.querySelectorAll(".close-report").forEach(button => button.onclick = () => reportDialog.close());
@@ -218,12 +311,20 @@ document.addEventListener("DOMContentLoaded", () => {
   renderWizard();
   if (typeof FullCalendar === "undefined") { document.querySelector("#calendar").innerHTML = '<div class="message error">FullCalendar não carregou. Verifique o acesso ao CDN.</div>'; return; }
   calendar = new FullCalendar.Calendar($("#calendar"), {
-    editable: true, eventStartEditable: true, eventDurationEditable: true,
+    editable: true, droppable: true, eventStartEditable: true, eventDurationEditable: true,
     locale: "pt-br", initialView: "dayGridMonth", height: "auto", firstDay: 1, dayMaxEvents: 3,
     headerToolbar: { left: "prev,next today", center: "title", right: "dayGridMonth,timeGridWeek" },
     buttonText: { today: "Hoje", month: "Mês", week: "Semana" }, dayHeaderFormat: { weekday: "long" },
     allDaySlot: false, slotMinTime: "07:00:00", slotMaxTime: "19:00:00", slotDuration: "01:00:00",
     events: "/api/agendamentos",
+    drop: info => {
+      info.draggedEl.remove();
+      selectedCalendarDate = info.dateStr.slice(0,10);
+      const cnpj = info.draggedEl.dataset.cnpj;
+      const group = pendingSupplierGroups.find(item => item.cnpj === cnpj);
+      if (!group) { alert("Selecione novamente os XMLs deste fornecedor para concluir o agendamento."); return; }
+      openNew(selectedCalendarDate); chooseSupplierGroup(group); formDialog.showModal();
+    },
     eventDrop: async info => {
       const start = info.event.start;
       const end = info.event.end || new Date(start.getTime() + 3600000);
@@ -238,8 +339,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const response = await fetch(`/api/agendamentos/${info.event.id}/reagendar`, { method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
       const result = await response.json(); if (!response.ok) { info.revert(); alert(result.mensagem); }
     },
-    dateClick: info => openNew(info.dateStr), eventClick: info => showDetail(info.event),
+    dateClick: info => { selectedCalendarDate = info.dateStr; loadOccupancy(selectedCalendarDate); document.querySelectorAll(".fc-daygrid-day").forEach(el => el.classList.remove("selected-day")); info.dayEl.classList.add("selected-day"); }, eventClick: info => showDetail(info.event),
     datesSet: info => loadIndicators(info.view.currentStart.toISOString().slice(0, 10))
   });
-  calendar.render();
+  calendar.render(); loadCollections(); loadOccupancy(selectedCalendarDate);
 });

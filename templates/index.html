@@ -42,11 +42,11 @@
   <section class="workspace">
     <article class="panel calendar-panel"><div id="calendar"></div></article>
     <aside class="panel week-panel">
-      <p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div><h3>Ocupação por horário</h3><div id="scheduleOccupancy" class="slot-grid"></div><h3>Ranking mensal</h3><div id="supplierRanking" class="ranking-list"></div>
+      <p class="eyebrow">CAPACIDADE</p><h2>Carga da semana</h2><div id="weekCards" class="week-cards"></div><h3>Ocupação por horário</h3><div id="scheduleOccupancy" class="slot-grid"></div>
       <div class="tip"><strong>Dica de equalização</strong><p>O sistema busca manter até 100 notas por dia e permite inclusão controlada até 120 notas.</p></div>
     </aside>
   </section>
-</main>
+<section class="panel collection-panel"><div class="panel-title"><div><p class="eyebrow">TRATATIVAS OBRIGATÓRIAS</p><h2>Cobrança de OC</h2><p>Notas sem OC precisam de solução antes do agendamento.</p></div><button type="button" class="btn btn-light" id="refreshCollections">Atualizar</button></div><div id="collectionKpis" class="collection-kpis"></div><div id="collectionList" class="collection-list"></div></section></main>
 
 <dialog id="formDialog">
   <form id="appointmentForm" enctype="multipart/form-data">
@@ -54,12 +54,12 @@
     <div class="dialog-head"><div><p class="eyebrow">INCLUSÃO / EDIÇÃO</p><h2 id="formTitle">Novo agendamento</h2></div><button type="button" class="icon-btn close">×</button></div>
     <div id="message" class="message hidden"></div>
     <label class="type-flag"><input type="checkbox" id="outroTipo"><span><strong>Outro tipo de agendamento</strong><small>Inventário, manutenção, visita, auditoria ou bloqueio.</small></span></label>
-    <input type="hidden" name="tipo_agendamento" id="tipoAgendamento" value="notas">
+    <input type="hidden" name="fornecedor_cnpj_selecionado" id="selectedSupplierCnpj"><input type="hidden" name="cnpjs_processados_json" id="processedSupplierCnpjs" value="[]"><input type="hidden" name="tipo_agendamento" id="tipoAgendamento" value="notas">
 
     <div class="form-grid">
       <label>Data agendada*<input type="date" name="data_agendada" id="dataAgendada" required></label>
-      <label>Hora agendada*<input type="time" name="hora_agendada" id="horaAgendada" required></label>
-      <label>Horário fim<input type="time" name="horario_fim" id="horarioFim"></label>
+      <label>Horário fixo*<select name="horario_inicio" id="horarioInicio" required><option value="">Selecione</option><option value="07:00">07:00 às 08:00</option><option value="08:00">08:00 às 09:00</option><option value="09:00">09:00 às 10:00</option><option value="10:00">10:00 às 11:00</option><option value="11:00">11:00 às 12:00</option><option value="12:00">12:00 às 13:00</option><option value="13:00">13:00 às 14:00</option><option value="14:00">14:00 às 15:00</option><option value="15:00">15:00 às 16:00</option><option value="16:00">16:00 às 17:00</option><option value="17:00">17:00 às 18:00</option><option value="18:00">18:00 às 19:00</option></select></label>
+      <label>Horário final<input type="text" id="horarioFim" readonly placeholder="Preenchido automaticamente"></label>
       <label>Status<select name="status" id="statusAgendamento"><option value="agendado">Agendado</option><option value="recebido">Recebido</option><option value="recebido_parcial">Recebido parcial</option><option value="cancelado">Cancelado</option></select></label>
 
       <label class="note-field">Quantidade de notas*<div class="quantity-line"><input type="number" name="quantidade_notas" id="quantidadeNotas" min="1" max="120" value="1" required><button type="button" class="btn btn-soft" id="prepareNotes">Preparar</button></div></label>
@@ -89,10 +89,10 @@
   <div class="dialog-actions"><button type="button" class="btn btn-light" id="printAppointment">Imprimir</button><button type="button" class="btn btn-light" id="editAppointment">Editar</button><button type="button" class="btn btn-danger" id="deleteAppointment">Excluir</button><button type="button" class="btn btn-light close-detail">Fechar</button></div>
 </div></dialog>
 
-<dialog id="suppliersDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">FORNECEDORES</p><h2>Perfis de fornecedores</h2></div><button type="button" class="icon-btn close-suppliers">×</button></div><input type="text" id="supplierSearch" placeholder="Pesquisar por CNPJ ou razão social"><div id="suppliersList" class="suppliers-list"></div></div></dialog>
+<dialog id="suppliersDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">FORNECEDORES</p><h2>Perfis de fornecedores</h2></div><button type="button" class="icon-btn close-suppliers">×</button></div><input type="text" id="supplierSearch" placeholder="Pesquisar por CNPJ ou razão social"><h3>Top 3 do mês</h3><div id="supplierRanking" class="podium"></div><div id="suppliersList" class="suppliers-list"></div></div></dialog>
 <dialog id="supplierProfileDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">PERFIL</p><h2 id="supplierProfileTitle">Fornecedor</h2></div><button type="button" class="icon-btn close-supplier-profile">×</button></div><div id="supplierProfileContent"></div></div></dialog>
 
-<dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="format-picker"><strong>Formato</strong><label><input type="radio" name="formato" value="csv" checked> CSV para Excel</label><label><input type="radio" name="formato" value="json"> JSON estruturado</label><label><input type="radio" name="formato" value="nivelamento"> Nivelamento semanal</label><label><input type="radio" name="formato" value="excecoes"> Exceções</label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
+<dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="report-options"><label>Tipo de relatório<select name="tipo" id="reportType"><option value="agendamentos">Agendamentos</option><option value="fornecedores">Fornecedores</option><option value="ranking">Ranking mensal</option><option value="nivelamento">Nivelamento semanal</option><option value="cobrancas">Cobrança de OC</option></select></label><label id="reportPeriodLabel">Período<select name="periodo" id="reportPeriod"><option value="dia">Dia</option><option value="semana">Semana</option><option value="mes" selected>Mês</option></select></label><label>Data de referência<input type="date" name="data" id="reportReference"></label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.js"></script>
 <script src="/static/js/app.js"></script>
