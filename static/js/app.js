@@ -77,6 +77,11 @@ function resizeNotes() {
   if (notes.length > quantity) notes = notes.slice(0, quantity);
   currentNote = Math.min(currentNote, quantity - 1);
   renderWizard();
+  const today = new Date();
+  const end = today.toISOString().slice(0,10);
+  const start = new Date(today); start.setDate(today.getDate() - 6);
+  $("#dashboardStart").value = start.toISOString().slice(0,10);
+  $("#dashboardEnd").value = end;
   checkSuggestion();
 }
 
@@ -209,12 +214,47 @@ async function loadIndicators(reference) {
   const response = await fetch(`/api/indicadores?data=${reference}`);
   if (!response.ok) return;
   const data = await response.json();
-  $("#periodo").textContent = `Semana de ${data.periodo}`;
-  $("#kpiNotas").textContent = data.semana.notas; $("#kpiMedia").textContent = data.semana.media_notas_dia_util.toLocaleString("pt-BR");
-  $("#kpiAgendamentos").textContent = data.semana.agendamentos; $("#kpiVolumes").textContent = data.semana.volumes;
-  $("#kpiNotasMes").textContent = data.mes.notas; $("#kpiVolumesMes").textContent = data.mes.volumes; $("#kpiAgendamentosMes").textContent = data.mes.agendamentos; $("#kpiMesPeriodo").textContent = `Mês ${data.mes.periodo}`;
   await Promise.all([loadOccupancy(reference), loadRanking(reference)]);
-  $("#weekCards").innerHTML = data.semana.carga_semana.map(item => `<div class="day-card"><div><strong>${item.dia}</strong><span>${brDate(item.data)} · ${item.agendamentos} agendamento(s)</span></div><div class="load-pill ${item.notas > 100 ? "high" : ""}">${item.notas} nota(s)</div></div>`).join("");
+  $("#weekCards").innerHTML = data.semana.carga_semana.map(item => `<div class="day-card"><div><strong>${item.dia}</strong><span>${brDate(item.data)} · ${item.agendamentos} agendamento(s)</span></div><div class="day-loads"><div class="load-pill ${item.notas > 100 ? "high" : ""}">${item.notas} nota(s)</div><div class="volume-pill">${item.volumes || 0} volume(s)</div></div></div>`).join("");
+}
+
+async function queryDashboard(event) {
+  event.preventDefault();
+  const start = $("#dashboardStart").value;
+  const end = $("#dashboardEnd").value;
+  const message = $("#dashboardQueryMessage");
+  if (!start || !end) { message.textContent = "Informe a data inicial e a data final."; message.className = "dashboard-query-message error"; return; }
+  message.textContent = "Consultando período..."; message.className = "dashboard-query-message";
+  try {
+    const response = await fetch(`/api/consulta-painel?inicio=${encodeURIComponent(start)}&fim=${encodeURIComponent(end)}`);
+    const data = await response.json();
+    if (!response.ok) { message.textContent = data.mensagem || "Não foi possível consultar o período."; message.className = "dashboard-query-message error"; return; }
+    const values = data.indicadores;
+    $("#queryNotes").textContent = values.notas;
+    $("#queryAverage").textContent = Number(values.media_notas_dia_util || 0).toLocaleString("pt-BR");
+    $("#queryBusinessDays").textContent = `${data.dias_uteis} dia(s) útil(eis)`;
+    $("#queryAppointments").textContent = values.agendamentos;
+    $("#queryVolumes").textContent = values.volumes;
+    $("#queryMovementDays").textContent = values.dias_movimento;
+    $("#queryMaxNotes").textContent = values.maior_carga_notas;
+    $("#queryCapacity").textContent = values.capacidade_ideal_dia;
+    $("#queryLimit").textContent = values.limite_dia;
+    $("#dashboardPeriodTitle").textContent = `${brDate(data.inicio)} a ${brDate(data.fim)}`;
+    $("#queryDailyLoads").innerHTML = data.carga_diaria.length ? `<h3>Carga por dia no período</h3>${data.carga_diaria.map(item => `<div class="query-day-row"><strong>${brDate(item.data_agendada)}</strong><span>${item.agendamentos} agendamento(s)</span><span>${item.notas} nota(s)</span><span>${item.volumes} volume(s)</span></div>`).join("")}` : '<p class="empty">Nenhum agendamento válido no período pesquisado.</p>';
+    $("#dashboardResults").hidden = false;
+    message.textContent = "Consulta concluída. Os resultados foram revelados abaixo."; message.className = "dashboard-query-message success";
+    $("#dashboardResults").scrollIntoView({behavior:"smooth", block:"start"});
+  } catch (error) {
+    console.error(error); message.textContent = `Falha na consulta: ${error.message || error}`; message.className = "dashboard-query-message error";
+  }
+}
+
+function clearDashboardQuery() {
+  $("#dashboardQueryForm").reset();
+  $("#dashboardResults").hidden = true;
+  $("#queryDailyLoads").innerHTML = "";
+  $("#dashboardQueryMessage").textContent = "Informe o período para revelar notas, volumes, agendamentos e capacidade.";
+  $("#dashboardQueryMessage").className = "dashboard-query-message";
 }
 
 function fileLinks(files) { return files?.length ? files.map(file => `<a class="file-link" href="/uploads/${filePath(file.path)}">${escapeHtml(file.nome)}</a>`).join("") : "Não anexado"; }
@@ -265,7 +305,7 @@ async function submitForm(event) {
     const data = await response.json();
     if (!response.ok) {
       setMessage(data.mensagem || "Não foi possível salvar.", "error");
-      if (data.requer_tratativa_oc) { formDialog.close(); await loadCollections(); document.querySelector(".collection-panel").scrollIntoView({behavior:"smooth"}); }
+      if (data.requer_tratativa_oc) { formDialog.close(); await loadCollections(); $("#collectionsDialog").showModal(); }
       return;
     }
     setMessage(data.mensagem, "success"); calendar.refetchEvents(); await Promise.all([loadIndicators($("#dataAgendada").value), loadCollections()]);
@@ -301,7 +341,10 @@ async function openSupplierProfile(id) {
   const response = await fetch(`/api/fornecedores/${id}`); const data = await response.json();
   if (!response.ok) { alert(data.mensagem || "Fornecedor não encontrado."); return; }
   $("#supplierProfileTitle").textContent = data.fornecedor.razao_social;
-  $("#supplierProfileContent").innerHTML = `<section class="supplier-profile-head"><strong>${escapeHtml(data.fornecedor.razao_social)}</strong><span>CNPJ: ${escapeHtml(data.fornecedor.cnpj_formatado)}</span></section><section class="kpis profile-kpis"><article class="kpi"><span>Total de notas</span><strong>${data.indicadores.total_notas}</strong></article><article class="kpi"><span>Total de volumes</span><strong>${data.indicadores.total_volumes}</strong></article><article class="kpi"><span>Agendamentos</span><strong>${data.indicadores.total_agendamentos}</strong></article><article class="kpi"><span>Próxima data</span><strong>${brDate(data.indicadores.proxima_data)}</strong></article></section><h3>Datas agendadas</h3><div class="history-list">${data.agendamentos.map(item => `<div class="history-row"><strong>${brDate(item.data_agendada)} ${escapeHtml(item.hora_agendada || "")}</strong><span>${item.quantidade_notas} nota(s)</span><span>${item.total_volumes} volume(s)</span><span>${escapeHtml(item.status)}</span></div>`).join("")}</div>`;
+  const quality = data.qualidade_documental || {};
+  const totalNotes = Number(data.indicadores.total_notas || 0);
+  const noOcRate = totalNotes ? ((Number(quality.ocorrencias_sem_oc || 0) / totalNotes) * 100).toFixed(1) : "0.0";
+  $("#supplierProfileContent").innerHTML = `<section class="supplier-profile-head"><strong>${escapeHtml(data.fornecedor.razao_social)}</strong><span>CNPJ: ${escapeHtml(data.fornecedor.cnpj_formatado)}</span></section><section class="kpis profile-kpis"><article class="kpi"><span>Total de notas</span><strong>${totalNotes}</strong></article><article class="kpi"><span>Total de volumes</span><strong>${data.indicadores.total_volumes}</strong></article><article class="kpi"><span>Agendamentos</span><strong>${data.indicadores.total_agendamentos}</strong></article><article class="kpi"><span>Próxima data</span><strong>${brDate(data.indicadores.proxima_data)}</strong></article></section><h3>Qualidade documental</h3><section class="kpis documentary-kpis"><article class="kpi warning"><span>Ocorrências sem OC</span><strong>${quality.ocorrencias_sem_oc || 0}</strong></article><article class="kpi"><span>Taxa sobre notas</span><strong>${noOcRate}%</strong></article><article class="kpi"><span>Pendentes</span><strong>${quality.pendentes || 0}</strong></article><article class="kpi"><span>Agendadas após tratativa</span><strong>${quality.agendadas || 0}</strong></article><article class="kpi"><span>Cartas de correção</span><strong>${quality.cartas_correcao || 0}</strong></article><article class="kpi"><span>OCs recebidas</span><strong>${quality.ocs_recebidas || 0}</strong></article><article class="kpi"><span>Recusadas</span><strong>${quality.recusadas || 0}</strong></article><article class="kpi"><span>Tempo médio</span><strong>${quality.horas_medias || 0}h</strong></article></section><h3>Histórico documental</h3><div class="history-list">${(data.historico_documental || []).map(item => `<div class="history-row"><strong>NF ${escapeHtml(item.numero_nota)}</strong><span>${escapeHtml(item.status)}</span><span>${escapeHtml(item.solucao_tipo || "Sem solução")}</span><span>${brDate((item.criado_em || "").slice(0,10))}</span></div>`).join("") || '<p class="empty">Nenhuma ocorrência sem OC registrada.</p>'}</div><h3>Datas agendadas</h3><div class="history-list">${data.agendamentos.map(item => `<div class="history-row"><strong>${brDate(item.data_agendada)} ${escapeHtml(item.hora_agendada || "")}</strong><span>${item.quantidade_notas} nota(s)</span><span>${item.total_volumes} volume(s)</span><span>${escapeHtml(item.status)}</span></div>`).join("")}</div>`;
   supplierProfileDialog.showModal();
 }
 
@@ -374,6 +417,9 @@ $("#deleteAppointment").onclick = async () => { if (!selectedId || !confirm("Exc
 $("#editAppointment").onclick = () => selectedData && openEdit(selectedData); $("#printAppointment").onclick = () => window.print();
 $("#openForm").onclick = () => openNew(); $("#openReport").onclick = () => reportDialog.showModal();
 $("#openSuppliers").onclick = async () => { await loadSuppliers(); suppliersDialog.showModal(); };
+const openCollectionsDialog = async () => { await loadCollections(); $("#collectionsDialog").showModal(); };
+$("#openCollections").onclick = openCollectionsDialog;
+$("#openCollectionsSummary").onclick = openCollectionsDialog;
 $("#supplierSearch").oninput = event => { const term = event.target.value.toLowerCase().replace(/\D/g, ""); const raw = event.target.value.toLowerCase(); renderSuppliers(suppliersCache.filter(item => item.razao_social.toLowerCase().includes(raw) || item.cnpj.includes(term))); };
 $("#reportForm").onsubmit = event => { event.preventDefault(); const data = new FormData(event.target); const format = data.get("formato") || "csv"; data.delete("formato"); const type = data.get("tipo") || "agendamentos"; data.delete("tipo"); data.delete("formato");
   const routes = {agendamentos:"/relatorio.agendamentos.csv", fornecedores:"/relatorio.fornecedores.csv", ranking:"/relatorio.ranking.csv", nivelamento:"/relatorio.nivelamento.csv", cobrancas:"/relatorio.cobrancas.csv"};
@@ -383,6 +429,11 @@ document.querySelectorAll(".close-detail").forEach(button => button.onclick = ()
 document.querySelectorAll(".close-report").forEach(button => button.onclick = () => reportDialog.close());
 document.querySelectorAll(".close-suppliers").forEach(button => button.onclick = () => suppliersDialog.close());
 document.querySelectorAll(".close-supplier-profile").forEach(button => button.onclick = () => supplierProfileDialog.close());
+document.querySelectorAll(".close-collections").forEach(button => button.onclick = () => $("#collectionsDialog").close());
+
+$("#dashboardQueryForm").onsubmit = queryDashboard;
+$("#clearDashboardQuery").onclick = clearDashboardQuery;
+$("#hideDashboardResults").onclick = () => { $("#dashboardResults").hidden = true; $("#dashboardQueryMessage").textContent = "Resultados ocultados. Consulte novamente ou ajuste o período."; };
 
 document.addEventListener("DOMContentLoaded", () => {
   renderWizard();
@@ -427,5 +478,5 @@ document.addEventListener("DOMContentLoaded", () => {
     }, eventClick: info => showDetail(info.event),
     datesSet: info => loadIndicators(info.view.currentStart.toISOString().slice(0, 10))
   });
-  calendar.render(); loadCollections(); loadOccupancy(selectedCalendarDate);
+  calendar.render(); loadOccupancy(selectedCalendarDate);
 });

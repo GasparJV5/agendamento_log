@@ -636,6 +636,7 @@ def daily_loads(target: date) -> list[dict[str, Any]]:
             """
             SELECT data_agendada,
                    COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento = 'notas' THEN volumes ELSE 0 END), 0) AS volumes,
                    COUNT(*) AS agendamentos
             FROM agendamentos
             WHERE data_agendada BETWEEN ? AND ?
@@ -654,6 +655,7 @@ def daily_loads(target: date) -> list[dict[str, Any]]:
             "data": data_key,
             "dia": WEEKDAYS_PT[i],
             "notas": int(stored.get("notas", 0) or 0),
+            "volumes": int(stored.get("volumes", 0) or 0),
             "agendamentos": int(stored.get("agendamentos", 0) or 0),
         })
     return result
@@ -867,6 +869,63 @@ def list_appointments():
             "extendedProps": item,
         })
     return jsonify(events)
+
+
+@app.get("/api/consulta-painel")
+def dashboard_query():
+    start = parse_date(request.args.get("inicio", ""))
+    end = parse_date(request.args.get("fim", ""))
+    if end < start:
+        return jsonify({"ok": False, "mensagem": "A data final deve ser igual ou posterior à data inicial."}), 400
+    if (end - start).days > 366:
+        return jsonify({"ok": False, "mensagem": "Consulte no máximo 367 dias por vez."}), 400
+
+    with get_db() as conn:
+        totals = conn.execute("""
+            SELECT COUNT(*) AS agendamentos,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN volumes ELSE 0 END), 0) AS volumes,
+                   COUNT(DISTINCT data_agendada) AS dias_movimento
+            FROM agendamentos
+            WHERE data_agendada BETWEEN ? AND ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
+        """, (start.isoformat(), end.isoformat())).fetchone()
+        daily = conn.execute("""
+            SELECT data_agendada,
+                   COUNT(*) AS agendamentos,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN quantidade_notas ELSE 0 END), 0) AS notas,
+                   COALESCE(SUM(CASE WHEN tipo_agendamento='notas' THEN volumes ELSE 0 END), 0) AS volumes
+            FROM agendamentos
+            WHERE data_agendada BETWEEN ? AND ?
+              AND COALESCE(status, 'agendado') <> 'cancelado'
+            GROUP BY data_agendada
+            ORDER BY data_agendada
+        """, (start.isoformat(), end.isoformat())).fetchall()
+
+    calendar_days = (end - start).days + 1
+    business_days = sum(
+        1 for offset in range(calendar_days)
+        if (start + timedelta(days=offset)).weekday() < 5
+    )
+    notes = int(totals["notas"] or 0)
+    max_notes = max((int(row["notas"] or 0) for row in daily), default=0)
+    return jsonify({
+        "ok": True,
+        "inicio": start.isoformat(),
+        "fim": end.isoformat(),
+        "dias_uteis": business_days,
+        "indicadores": {
+            "notas": notes,
+            "volumes": int(totals["volumes"] or 0),
+            "agendamentos": int(totals["agendamentos"] or 0),
+            "media_notas_dia_util": round(notes / business_days, 1) if business_days else 0,
+            "dias_movimento": int(totals["dias_movimento"] or 0),
+            "maior_carga_notas": max_notes,
+            "capacidade_ideal_dia": DAILY_TARGET,
+            "limite_dia": DAILY_LIMIT,
+        },
+        "carga_diaria": [dict(row) for row in daily],
+    })
 
 
 @app.get("/api/indicadores")
@@ -1468,6 +1527,34 @@ def supplier_profile(supplier_id: int):
             "SELECT * FROM agendamentos WHERE fornecedor_id = ? ORDER BY data_agendada DESC, COALESCE(hora_agendada, horario_inicio, '23:59') DESC, id DESC",
             (supplier_id,),
         ).fetchall()
+        documentary = conn.execute(
+            """
+            SELECT COUNT(*) AS ocorrencias_sem_oc,
+                   SUM(CASE WHEN status = 'pendente' THEN 1 ELSE 0 END) AS pendentes,
+                   SUM(CASE WHEN status = 'tratado' THEN 1 ELSE 0 END) AS liberadas,
+                   SUM(CASE WHEN status = 'agendado' THEN 1 ELSE 0 END) AS agendadas,
+                   SUM(CASE WHEN status = 'recusado' THEN 1 ELSE 0 END) AS recusadas,
+                   SUM(CASE WHEN status = 'excluido' THEN 1 ELSE 0 END) AS excluidas,
+                   SUM(CASE WHEN solucao_tipo = 'carta_correcao' THEN 1 ELSE 0 END) AS cartas_correcao,
+                   SUM(CASE WHEN solucao_tipo = 'ordem_compra' THEN 1 ELSE 0 END) AS ocs_recebidas,
+                   AVG(CASE WHEN tratado_em IS NOT NULL
+                       THEN (julianday(tratado_em) - julianday(criado_em)) * 24 END) AS horas_medias
+            FROM tratativas_oc
+            WHERE fornecedor_cnpj = ?
+            """,
+            (supplier["cnpj"],),
+        ).fetchone()
+        treatment_history = conn.execute(
+            """
+            SELECT numero_nota, status, solucao_tipo, solucao_detalhe,
+                   responsavel, criado_em, tratado_em, motivo_encerramento
+            FROM tratativas_oc
+            WHERE fornecedor_cnpj = ?
+            ORDER BY criado_em DESC, id DESC
+            LIMIT 50
+            """,
+            (supplier["cnpj"],),
+        ).fetchall()
 
     return jsonify({
         "fornecedor": {
@@ -1492,6 +1579,18 @@ def supplier_profile(supplier_id: int):
                 "volumes": int(monthly["volumes"] or 0),
             },
         },
+        "qualidade_documental": {
+            "ocorrencias_sem_oc": int(documentary["ocorrencias_sem_oc"] or 0),
+            "pendentes": int(documentary["pendentes"] or 0),
+            "liberadas": int(documentary["liberadas"] or 0),
+            "agendadas": int(documentary["agendadas"] or 0),
+            "recusadas": int(documentary["recusadas"] or 0),
+            "excluidas": int(documentary["excluidas"] or 0),
+            "cartas_correcao": int(documentary["cartas_correcao"] or 0),
+            "ocs_recebidas": int(documentary["ocs_recebidas"] or 0),
+            "horas_medias": round(float(documentary["horas_medias"] or 0), 1),
+        },
+        "historico_documental": [dict(row) for row in treatment_history],
         "agendamentos": [serialize_row(row) for row in appointments],
     })
 

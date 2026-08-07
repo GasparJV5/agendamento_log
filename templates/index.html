@@ -14,29 +14,43 @@
     <div><strong>Agenda de Recebimento</strong><small>Planejamento, fornecedores e equalização semanal</small></div>
   </div>
   <div class="top-actions">
-    <button type="button" class="btn btn-light" id="openSuppliers">Fornecedores</button>
+    <button type="button" class="btn btn-light" id="openSuppliers">Fornecedores</button><button type="button" class="btn btn-light" id="openCollections">Cobrança de OC</button>
     <button type="button" class="btn btn-primary" id="openForm">+ Novo agendamento</button>
   </div>
 </header>
 
 <main class="container">
   <section class="hero">
-    <div><p class="eyebrow">VISÃO OPERACIONAL</p><h1>Recebimentos sob controle</h1><p id="periodo">Carregando período...</p></div>
+    <div><p class="eyebrow">VISÃO OPERACIONAL</p><h1>Recebimentos sob controle</h1><p id="periodo">Agenda operacional. Indicadores disponíveis por consulta.</p></div>
     <button type="button" class="btn btn-light" id="openReport">Exportar relatório</button>
   </section>
 
-  <section class="kpis">
-    <article class="kpi"><span>Notas na semana</span><strong id="kpiNotas">0</strong><small>Quantidade prevista</small></article>
-    <article class="kpi"><span>Média por dia útil</span><strong id="kpiMedia">0</strong><small>Notas / 5 dias</small></article>
-    <article class="kpi"><span>Agendamentos na semana</span><strong id="kpiAgendamentos">0</strong><small>Registros semanais</small></article>
-    <article class="kpi"><span>Volumes na semana</span><strong id="kpiVolumes">0</strong><small>Total informado</small></article>
+  <section class="dashboard-query panel">
+    <div class="dashboard-query-head"><div><p class="eyebrow">CONSULTA GERENCIAL</p><h2>Indicadores por período</h2><p>Os indicadores ficam ocultos até a realização da consulta.</p></div></div>
+    <form id="dashboardQueryForm" class="dashboard-query-form">
+      <label>Data inicial<input type="date" id="dashboardStart" required></label>
+      <label>Data final<input type="date" id="dashboardEnd" required></label>
+      <button type="submit" class="btn btn-primary">Consultar período</button>
+      <button type="button" class="btn btn-light" id="clearDashboardQuery">Limpar</button>
+    </form>
+    <div id="dashboardQueryMessage" class="dashboard-query-message">Informe o período para revelar notas, volumes, agendamentos e capacidade.</div>
   </section>
 
-  <section class="kpis monthly-kpis">
-    <article class="kpi kpi-month"><span>Notas no mês</span><strong id="kpiNotasMes">0</strong><small id="kpiMesPeriodo">Mês atual</small></article>
-    <article class="kpi kpi-month"><span>Volumes no mês</span><strong id="kpiVolumesMes">0</strong><small>Total mensal</small></article>
-    <article class="kpi kpi-month"><span>Agendamentos no mês</span><strong id="kpiAgendamentosMes">0</strong><small>Registros mensais</small></article>
-    <article class="kpi kpi-month"><span>Capacidade ideal</span><strong>100</strong><small>Limite permitido: 120 notas/dia</small></article>
+  <section id="dashboardResults" class="dashboard-results" hidden>
+    <div class="dashboard-results-head"><div><p class="eyebrow">RESULTADO DA CONSULTA</p><h2 id="dashboardPeriodTitle">Período consultado</h2></div><button type="button" class="btn btn-light" id="hideDashboardResults">Ocultar resultados</button></div>
+    <section class="kpis">
+      <article class="kpi"><span>Notas no período</span><strong id="queryNotes">0</strong><small>Quantidade prevista</small></article>
+      <article class="kpi"><span>Média por dia útil</span><strong id="queryAverage">0</strong><small id="queryBusinessDays">0 dias úteis</small></article>
+      <article class="kpi"><span>Agendamentos no período</span><strong id="queryAppointments">0</strong><small>Registros válidos</small></article>
+      <article class="kpi"><span>Volumes no período</span><strong id="queryVolumes">0</strong><small>Total informado</small></article>
+    </section>
+    <section class="kpis monthly-kpis">
+      <article class="kpi kpi-month"><span>Dias com movimento</span><strong id="queryMovementDays">0</strong><small>Dias com agendamento</small></article>
+      <article class="kpi kpi-month"><span>Maior carga diária</span><strong id="queryMaxNotes">0</strong><small>Notas em um dia</small></article>
+      <article class="kpi kpi-month"><span>Capacidade ideal</span><strong id="queryCapacity">100</strong><small>Notas por dia</small></article>
+      <article class="kpi kpi-month"><span>Limite permitido</span><strong id="queryLimit">120</strong><small>Notas por dia</small></article>
+    </section>
+    <div id="queryDailyLoads" class="query-daily-loads"></div>
   </section>
 
   <section class="workspace">
@@ -46,7 +60,7 @@
       <div class="tip"><strong>Dica de equalização</strong><p>O sistema busca manter até 100 notas por dia e permite inclusão controlada até 120 notas.</p></div>
     </aside>
   </section>
-<section class="panel collection-panel"><div class="panel-title"><div><p class="eyebrow">TRATATIVAS OBRIGATÓRIAS</p><h2>Cobrança de OC</h2><p>Notas sem OC precisam de solução antes do agendamento.</p></div><div class="panel-actions"><label class="history-toggle"><input type="checkbox" id="showClosedTreatments"> Mostrar recusadas/excluídas</label><button type="button" class="btn btn-light" id="refreshCollections">Atualizar</button></div></div><div id="collectionKpis" class="collection-kpis"></div><div id="collectionList" class="collection-list"></div></section></main>
+<section class="collection-summary"><div><p class="eyebrow">QUALIDADE DOCUMENTAL</p><strong>Cobrança de OC sob consulta</strong><span>A fila completa foi movida para uma consulta dedicada para manter a agenda limpa.</span></div><button type="button" class="btn btn-soft" id="openCollectionsSummary">Consultar pendências</button></section></main>
 
 <dialog id="formDialog">
   <form id="appointmentForm" enctype="multipart/form-data">
@@ -92,7 +106,7 @@
 <dialog id="suppliersDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">FORNECEDORES</p><h2>Perfis de fornecedores</h2></div><button type="button" class="icon-btn close-suppliers">×</button></div><input type="text" id="supplierSearch" placeholder="Pesquisar por CNPJ ou razão social"><h3>Top 3 do mês</h3><div id="supplierRanking" class="podium"></div><div id="suppliersList" class="suppliers-list"></div></div></dialog>
 <dialog id="supplierProfileDialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">PERFIL</p><h2 id="supplierProfileTitle">Fornecedor</h2></div><button type="button" class="icon-btn close-supplier-profile">×</button></div><div id="supplierProfileContent"></div></div></dialog>
 
-<dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="report-options"><label>Tipo de relatório<select name="tipo" id="reportType"><option value="agendamentos">Agendamentos</option><option value="fornecedores">Fornecedores</option><option value="ranking">Ranking mensal</option><option value="nivelamento">Nivelamento semanal</option><option value="cobrancas">Cobrança de OC</option></select></label><label id="reportPeriodLabel">Período<select name="periodo" id="reportPeriod"><option value="dia">Dia</option><option value="semana">Semana</option><option value="mes" selected>Mês</option></select></label><label>Data de referência<input type="date" name="data" id="reportReference"></label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
+<dialog id="collectionsDialog" class="wide-dialog"><div class="dialog-shell"><div class="dialog-head"><div><p class="eyebrow">QUALIDADE DOCUMENTAL</p><h2>Cobrança de OC</h2><p>Consulte, trate, agende, recuse ou exclua pendências.</p></div><button type="button" class="icon-btn close-collections">×</button></div><section class="panel collection-panel"><div class="panel-title"><div><p class="eyebrow">TRATATIVAS OBRIGATÓRIAS</p><h2>Cobrança de OC</h2><p>Notas sem OC precisam de solução antes do agendamento.</p></div><div class="panel-actions"><label class="history-toggle"><input type="checkbox" id="showClosedTreatments"> Mostrar recusadas/excluídas</label><button type="button" class="btn btn-light" id="refreshCollections">Atualizar</button></div></div><div id="collectionKpis" class="collection-kpis"></div><div id="collectionList" class="collection-list"></div></section></div></dialog><dialog id="reportDialog"><form id="reportForm"><div class="dialog-head"><div><p class="eyebrow">RELATÓRIO</p><h2>Exportar dados</h2></div><button type="button" class="icon-btn close-report">×</button></div><div class="form-grid"><label>Data inicial<input type="date" name="inicio"></label><label>Data final<input type="date" name="fim"></label><label class="full">Fornecedor<input type="text" name="fornecedor" placeholder="Opcional"></label></div><div class="report-options"><label>Tipo de relatório<select name="tipo" id="reportType"><option value="agendamentos">Agendamentos</option><option value="fornecedores">Fornecedores</option><option value="ranking">Ranking mensal</option><option value="nivelamento">Nivelamento semanal</option><option value="cobrancas">Cobrança de OC</option></select></label><label id="reportPeriodLabel">Período<select name="periodo" id="reportPeriod"><option value="dia">Dia</option><option value="semana">Semana</option><option value="mes" selected>Mês</option></select></label><label>Data de referência<input type="date" name="data" id="reportReference"></label></div><div class="dialog-actions"><button type="button" class="btn btn-light close-report">Cancelar</button><button class="btn btn-primary" type="submit">Baixar relatório</button></div></form></dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.18/index.global.min.js"></script>
 <script src="/static/js/app.js"></script>
