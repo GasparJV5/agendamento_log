@@ -46,11 +46,11 @@
       <div class="tip"><strong>Dica de equalização</strong><p>O sistema busca manter até 100 notas por dia e permite inclusão controlada até 120 notas.</p></div>
     </aside>
   </section>
-<section class="panel collection-panel"><div class="panel-title"><div><p class="eyebrow">TRATATIVAS OBRIGATÓRIAS</p><h2>Cobrança de OC</h2><p>Notas sem OC precisam de solução antes do agendamento.</p></div><button type="button" class="btn btn-light" id="refreshCollections">Atualizar</button></div><div id="collectionKpis" class="collection-kpis"></div><div id="collectionList" class="collection-list"></div></section></main>
+<section class="panel collection-panel"><div class="panel-title"><div><p class="eyebrow">TRATATIVAS OBRIGATÓRIAS</p><h2>Cobrança de OC</h2><p>Notas sem OC precisam de solução antes do agendamento.</p></div><div class="panel-actions"><label class="history-toggle"><input type="checkbox" id="showClosedTreatments"> Mostrar recusadas/excluídas</label><button type="button" class="btn btn-light" id="refreshCollections">Atualizar</button></div></div><div id="collectionKpis" class="collection-kpis"></div><div id="collectionList" class="collection-list"></div></section></main>
 
 <dialog id="formDialog">
   <form id="appointmentForm" enctype="multipart/form-data">
-    <input type="hidden" id="editingId">
+    <input type="hidden" id="editingId"><input type="hidden" id="activeTreatmentId">
     <div class="dialog-head"><div><p class="eyebrow">INCLUSÃO / EDIÇÃO</p><h2 id="formTitle">Novo agendamento</h2></div><button type="button" class="icon-btn close">×</button></div>
     <div id="message" class="message hidden"></div>
     <label class="type-flag"><input type="checkbox" id="outroTipo"><span><strong>Outro tipo de agendamento</strong><small>Inventário, manutenção, visita, auditoria ou bloqueio.</small></span></label>

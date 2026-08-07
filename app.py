@@ -191,6 +191,13 @@ def init_db() -> None:
                 tratado_em TEXT
             )
         """)
+        add_column_if_missing(conn, "tratativas_oc", "motivo_encerramento", "TEXT")
+        add_column_if_missing(conn, "tratativas_oc", "encerrado_por", "TEXT")
+        add_column_if_missing(conn, "tratativas_oc", "encerrado_em", "TEXT")
+        add_column_if_missing(conn, "tratativas_oc", "agendamento_id", "INTEGER")
+        add_column_if_missing(conn, "tratativas_oc", "nome_fantasia", "TEXT")
+        add_column_if_missing(conn, "tratativas_oc", "ordem_compra", "TEXT")
+        add_column_if_missing(conn, "tratativas_oc", "xml_path", "TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tratativa_oc_status ON tratativas_oc(status)")
 
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fornecedor_cnpj ON fornecedores(cnpj)")
@@ -928,23 +935,40 @@ def xml_preview():
         xml_files = request.files.getlist("xml")
         parsed = parse_xml_files(xml_files)
         groups = group_parsed_xmls(parsed)
+
+        # A pre-analysis is now an intake step: persist every XML immediately.
+        # This allows an OC treatment to be scheduled later without asking for the file again.
+        saved_xmls = save_uploads(xml_files, "xml", date.today())
+        saved_by_name = {item["nome"]: item for item in saved_xmls}
+
         with get_db() as conn:
             for note in parsed:
+                saved_xml = saved_by_name.get(secure_filename(note["arquivo"]))
+                xml_path = saved_xml["path"] if saved_xml else None
                 if note["tem_oc"]:
                     continue
                 reference = note["chave_acesso"] or f"{note['cnpj']}:{note['numero_nota']}:{note.get('serie') or ''}"
                 conn.execute("""
                     INSERT INTO tratativas_oc (
-                        chave_referencia, fornecedor_cnpj, fornecedor, numero_nota,
-                        serie, chave_acesso, volumes, xml_nome
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        chave_referencia, fornecedor_cnpj, fornecedor, nome_fantasia,
+                        numero_nota, serie, chave_acesso, volumes, xml_nome, xml_path,
+                        ordem_compra
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(chave_referencia) DO UPDATE SET
                         fornecedor=excluded.fornecedor,
                         volumes=excluded.volumes,
-                        xml_nome=excluded.xml_nome
+                        xml_nome=excluded.xml_nome,
+                        xml_path=COALESCE(excluded.xml_path, tratativas_oc.xml_path),
+                        nome_fantasia=excluded.nome_fantasia,
+                        status=CASE
+                            WHEN tratativas_oc.status IN ('recusado', 'excluido') THEN tratativas_oc.status
+                            ELSE tratativas_oc.status
+                        END
                 """, (
-                    reference, note["cnpj"], note["razao_social"], note["numero_nota"],
-                    note["serie"], note["chave_acesso"], int(note["volumes"] or 0), note["arquivo"],
+                    reference, note["cnpj"], note["razao_social"], note.get("nome_fantasia"),
+                    note["numero_nota"], note["serie"], note["chave_acesso"],
+                    int(note["volumes"] or 0), note["arquivo"], xml_path,
+                    (note.get("ordens_compra") or [None])[0],
                 ))
         return jsonify({
             "ok": True,
@@ -1036,10 +1060,15 @@ def create_appointment():
                                 continue
                             reference = pending_note["chave_acesso"] or f"{pending_note['cnpj']}:{pending_note['numero_nota']}:{pending_note.get('serie') or ''}"
                             treatment = conn.execute(
-                                "SELECT * FROM tratativas_oc WHERE chave_referencia=? AND status='tratado'",
+                                "SELECT * FROM tratativas_oc WHERE chave_referencia=?",
                                 (reference,),
                             ).fetchone()
-                            if not treatment:
+                            if treatment and treatment["status"] in ("recusado", "excluido"):
+                                raise ValueError(
+                                    f"A NF {pending_note['numero_nota']} foi {treatment['status']} e não pode ser agendada. "
+                                    "Reabra a tratativa antes de continuar."
+                                )
+                            if not treatment or treatment["status"] != "tratado":
                                 untreated.append({
                                     "numero_nota": pending_note["numero_nota"],
                                     "fornecedor": group["razao_social"],
@@ -1121,15 +1150,12 @@ def create_appointment():
                                 ),
                             )
                             if not note["tem_oc"]:
+                                reference = note["chave_acesso"] or f"{group['cnpj']}:{note['numero_nota']}:{note.get('serie') or ''}"
                                 conn.execute("""
-                                    INSERT INTO cobrancas_oc (
-                                        agendamento_id, nota_fiscal_id, fornecedor_id,
-                                        fornecedor_cnpj, fornecedor, numero_nota
-                                    ) VALUES (?, ?, ?, ?, ?, ?)
-                                """, (
-                                    appointment_id, int(note_cursor.lastrowid), supplier_id,
-                                    group["cnpj"], group["razao_social"], note["numero_nota"],
-                                ))
+                                    UPDATE tratativas_oc
+                                       SET status='agendado', agendamento_id=?
+                                     WHERE chave_referencia=? AND status='tratado'
+                                """, (appointment_id, reference))
 
                 remaining_cnpjs = [cnpj for cnpj in all_groups if cnpj not in processed_cnpjs and cnpj not in groups]
                 return jsonify({
@@ -1613,12 +1639,22 @@ def validate_duplicate_api():
 
 @app.get("/api/tratativas-oc")
 def list_oc_treatments():
+    include_closed = request.args.get("incluir_encerradas") == "1"
+    query = "SELECT * FROM tratativas_oc"
+    if not include_closed:
+        query += " WHERE status NOT IN ('excluido', 'recusado')"
+    query += " ORDER BY CASE status WHEN 'pendente' THEN 0 WHEN 'tratado' THEN 1 WHEN 'agendado' THEN 2 ELSE 3 END, criado_em"
     with get_db() as conn:
-        rows = conn.execute("""
-            SELECT * FROM tratativas_oc
-            ORDER BY CASE status WHEN 'pendente' THEN 0 ELSE 1 END, criado_em
-        """).fetchall()
-    return jsonify([dict(row) for row in rows])
+        rows = conn.execute(query).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["xml_arquivos"] = (
+            [{"nome": row["xml_nome"], "path": row["xml_path"]}]
+            if row["xml_path"] else []
+        )
+        result.append(item)
+    return jsonify(result)
 
 
 @app.patch("/api/tratativas-oc/<int:treatment_id>")
@@ -1642,6 +1678,143 @@ def treat_missing_oc(treatment_id: int):
                 responsavel=?, tratado_em=? WHERE id=?
         """, (solution_type, detail, responsible, datetime.now().isoformat(timespec="seconds"), treatment_id))
     return jsonify({"ok": True, "mensagem": "Tratativa concluída. A nota está liberada para agendamento."})
+
+
+@app.patch("/api/tratativas-oc/<int:treatment_id>/encerrar")
+def close_oc_treatment(treatment_id: int):
+    payload = request.get_json(silent=True) or {}
+    action = str(payload.get("acao", "")).strip()
+    reason = str(payload.get("motivo", "")).strip()
+    responsible = str(payload.get("responsavel", "")).strip()
+    if action not in {"recusar", "excluir"}:
+        return jsonify({"ok": False, "mensagem": "Escolha recusar ou excluir da fila."}), 400
+    if not reason:
+        return jsonify({"ok": False, "mensagem": "Informe o motivo do encerramento."}), 400
+    if not responsible:
+        return jsonify({"ok": False, "mensagem": "Informe o responsável pelo encerramento."}), 400
+    status = "recusado" if action == "recusar" else "excluido"
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM tratativas_oc WHERE id=?", (treatment_id,)).fetchone()
+        if not row:
+            return jsonify({"ok": False, "mensagem": "Tratativa não encontrada."}), 404
+        if row["status"] == "agendado":
+            return jsonify({"ok": False, "mensagem": "A nota já foi agendada. Cancele o agendamento antes de encerrar a tratativa."}), 409
+        conn.execute("""
+            UPDATE tratativas_oc
+               SET status=?, motivo_encerramento=?, encerrado_por=?, encerrado_em=?
+             WHERE id=?
+        """, (status, reason, responsible, datetime.now().isoformat(timespec="seconds"), treatment_id))
+    return jsonify({"ok": True, "mensagem": "Nota recusada." if status == "recusado" else "Nota removida da fila com registro de auditoria."})
+
+
+@app.patch("/api/tratativas-oc/<int:treatment_id>/reabrir")
+def reopen_oc_treatment(treatment_id: int):
+    payload = request.get_json(silent=True) or {}
+    responsible = str(payload.get("responsavel", "")).strip()
+    if not responsible:
+        return jsonify({"ok": False, "mensagem": "Informe o responsável pela reabertura."}), 400
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM tratativas_oc WHERE id=?", (treatment_id,)).fetchone()
+        if not row:
+            return jsonify({"ok": False, "mensagem": "Tratativa não encontrada."}), 404
+        if row["status"] not in ("recusado", "excluido"):
+            return jsonify({"ok": False, "mensagem": "Somente notas recusadas ou excluídas podem ser reabertas."}), 409
+        conn.execute("""
+            UPDATE tratativas_oc
+               SET status='pendente', motivo_encerramento=NULL, encerrado_por=NULL,
+                   encerrado_em=NULL, solucao_tipo=NULL, solucao_detalhe=NULL,
+                   responsavel=?, tratado_em=NULL
+             WHERE id=?
+        """, (responsible, treatment_id))
+    return jsonify({"ok": True, "mensagem": "Tratativa reaberta e devolvida à fila pendente."})
+
+
+@app.post("/api/tratativas-oc/<int:treatment_id>/agendar")
+def schedule_treated_missing_oc(treatment_id: int):
+    try:
+        payload = request.get_json(silent=True) or {}
+        scheduled = parse_date(str(payload.get("data_agendada", "")))
+        start_time = normalize_time(str(payload.get("horario_inicio", "")))
+        if not start_time:
+            raise ValueError("Selecione um horário fixo.")
+        end_time = slot_end(start_time)
+        observation = str(payload.get("observacao", "")).strip()
+
+        with get_db() as conn:
+            treatment = conn.execute(
+                "SELECT * FROM tratativas_oc WHERE id=?", (treatment_id,)
+            ).fetchone()
+            if not treatment:
+                return jsonify({"ok": False, "mensagem": "Tratativa não encontrada."}), 404
+            if treatment["status"] != "tratado":
+                raise ValueError("A nota precisa estar tratada e liberada antes do agendamento.")
+
+            validate_schedule_conflict(conn, scheduled, start_time, end_time)
+            validate_capacity_or_raise(scheduled, 1)
+            supplier_id = upsert_supplier(
+                conn,
+                treatment["fornecedor_cnpj"],
+                treatment["fornecedor"],
+                treatment["nome_fantasia"],
+            )
+            check_duplicate_invoice(
+                conn,
+                supplier_id,
+                treatment["numero_nota"],
+                treatment["serie"],
+                treatment["chave_acesso"],
+            )
+            now = datetime.now().isoformat(timespec="seconds")
+            appointment_cursor = conn.execute("""
+                INSERT INTO agendamentos (
+                    data_agendada, hora_agendada, horario_inicio, horario_fim,
+                    fornecedor, fornecedor_id, fornecedor_cnpj,
+                    quantidade_notas, numero_nota, volumes, observacao,
+                    xml_arquivos_json, oc_arquivos_json, tipo_agendamento, status,
+                    criado_em, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'notas', 'agendado', ?, ?)
+            """, (
+                scheduled.isoformat(), start_time, start_time, end_time,
+                treatment["fornecedor"], supplier_id, treatment["fornecedor_cnpj"],
+                treatment["numero_nota"], int(treatment["volumes"] or 0), observation,
+                json.dumps(
+                    [{"nome": treatment["xml_nome"], "path": treatment["xml_path"]}]
+                    if treatment["xml_path"] else [],
+                    ensure_ascii=False,
+                ),
+                json.dumps([], ensure_ascii=False), now, now,
+            ))
+            appointment_id = int(appointment_cursor.lastrowid)
+            conn.execute("""
+                INSERT INTO notas_fiscais (
+                    agendamento_id, fornecedor_id, fornecedor_cnpj, numero_nota, serie,
+                    chave_acesso, volumes, tem_oc, ordem_compra, xml_nome, xml_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """, (
+                appointment_id, supplier_id, treatment["fornecedor_cnpj"],
+                treatment["numero_nota"], treatment["serie"], treatment["chave_acesso"],
+                int(treatment["volumes"] or 0), treatment["ordem_compra"],
+                treatment["xml_nome"], treatment["xml_path"],
+            ))
+            conn.execute("""
+                UPDATE tratativas_oc
+                   SET status='agendado', agendamento_id=?
+                 WHERE id=?
+            """, (appointment_id, treatment_id))
+
+        return jsonify({
+            "ok": True,
+            "id": appointment_id,
+            "mensagem": "Nota tratada agendada sem reenviar o XML.",
+        }), 201
+    except ValueError as exc:
+        return jsonify({"ok": False, "mensagem": str(exc)}), 400
+    except sqlite3.Error as exc:
+        app.logger.exception("Erro ao agendar tratativa %s", treatment_id)
+        return jsonify({
+            "ok": False,
+            "mensagem": f"Erro de banco ao agendar a tratativa: {exc}",
+        }), 500
 
 
 @app.get("/api/cobrancas-oc")
@@ -1743,8 +1916,8 @@ def report_appointments_period_csv():
 def report_collections_csv():
     with get_db() as conn: rows=conn.execute("SELECT * FROM cobrancas_oc ORDER BY identificado_em").fetchall()
     output=io.StringIO(); output.write("\ufeff"); writer=csv.writer(output, delimiter=";")
-    writer.writerow(["PAINEL DE COBRANÇA DE OC"]); writer.writerow(["Fornecedor", "CNPJ", "Nota", "Status", "Responsável", "Identificado em", "Última cobrança", "Resolvido em", "Observação"])
-    for row in rows: writer.writerow([row["fornecedor"],format_cnpj(row["fornecedor_cnpj"]),row["numero_nota"],row["status"],row["responsavel"],row["identificado_em"],row["ultima_cobranca_em"],row["resolvido_em"],row["observacao"]])
+    writer.writerow(["PAINEL DE COBRANÇA DE OC"]); writer.writerow(["Fornecedor", "CNPJ", "Nota", "Status", "Responsável", "Identificado em", "Última cobrança", "Resolvido em", "Observação", "Motivo encerramento", "Encerrado por", "Encerrado em"])
+    for row in rows: writer.writerow([row["fornecedor"],format_cnpj(row["fornecedor_cnpj"]),row["numero_nota"],row["status"],row["responsavel"],row["identificado_em"],row["ultima_cobranca_em"],row["resolvido_em"],row["observacao"], "", "", ""])
     return Response(output.getvalue(), mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="cobrancas_oc.csv"'})
 
 

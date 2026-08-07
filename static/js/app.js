@@ -9,6 +9,8 @@ let suppliersCache = [];
 let selectedCalendarDate = new Date().toLocaleDateString("sv-SE");
 let pendingSupplierGroups = [];
 let processedSupplierCnpjs = [];
+let activeTreatment = null;
+let treatmentCache = [];
 
 const $ = selector => document.querySelector(selector);
 const form = $("#appointmentForm");
@@ -141,13 +143,37 @@ function resetForm(keepBatch = false) {
   form.reset(); hideMessage();
   if (!keepBatch) { processedSupplierCnpjs = []; pendingSupplierGroups = []; }
   $("#processedSupplierCnpjs").value = JSON.stringify(processedSupplierCnpjs);
+  activeTreatment = null;
+  $("#activeTreatmentId").value = "";
   $("#editingId").value = ""; $("#selectedSupplierCnpj").value = ""; $("#formTitle").textContent = "Novo agendamento";
   $("#statusAgendamento").value = "agendado"; $("#xmlCount").textContent = "Nenhum arquivo selecionado"; $("#ocCount").textContent = "Nenhum arquivo selecionado";
   $("#xmlPreview").classList.add("hidden"); notes = [{ numero_nota: "", volumes: 0 }]; currentNote = 0; $("#quantidadeNotas").value = 1;
 }
 
+
+function openTreatedScheduling(item, dateString = selectedCalendarDate, startTime = "") {
+  openNew(dateString);
+  activeTreatment = item;
+  $("#activeTreatmentId").value = String(item.id);
+  $("#formTitle").textContent = `Agendar NF tratada ${item.numero_nota}`;
+  $("#fornecedor").value = item.fornecedor;
+  $("#fornecedor").readOnly = true;
+  notes = [{numero_nota: String(item.numero_nota), volumes: Number(item.volumes || 0), volumes_identificados: true}];
+  $("#quantidadeNotas").value = 1;
+  currentNote = 0;
+  renderWizard();
+  $("#currentNoteNumber").readOnly = true;
+  if (startTime) { $("#horarioInicio").value = startTime; updateFixedEnd(); }
+  const storedXml = item.xml_arquivos?.length
+    ? ` XML armazenado: ${item.xml_arquivos[0].nome}.`
+    : " XML antigo sem arquivo persistido: execute a pré-análise do XML uma única vez.";
+  setMessage(`Tratativa carregada do banco.${storedXml}`, item.xml_arquivos?.length ? "success" : "error");
+}
+
 function openNew(dateString) {
   resetForm();
+  $("#fornecedor").readOnly = false;
+  $("#currentNoteNumber").readOnly = false;
   $("#dataAgendada").value = dateString || new Date().toISOString().slice(0, 10);
   $("#horarioInicio").value = ""; updateFixedEnd();
   toggleType(); formDialog.showModal();
@@ -203,6 +229,33 @@ function showDetail(event) {
 
 async function submitForm(event) {
   event.preventDefault(); hideMessage();
+
+  if (activeTreatment) {
+    const startTime = $("#horarioInicio").value;
+    if (!startTime) { setMessage("Selecione um horário fixo.", "error"); return; }
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true; button.textContent = "Agendando...";
+    try {
+      const response = await fetch(`/api/tratativas-oc/${activeTreatment.id}/agendar`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({data_agendada: $("#dataAgendada").value, horario_inicio: startTime, observacao: $("#observacao").value})
+      });
+      const data = await response.json();
+      if (!response.ok) { setMessage(data.mensagem || "Não foi possível agendar.", "error"); return; }
+      setMessage(data.mensagem, "success");
+      calendar.refetchEvents();
+      await Promise.all([loadIndicators($("#dataAgendada").value), loadCollections(), loadOccupancy($("#dataAgendada").value)]);
+      activeTreatment = null;
+      setTimeout(() => formDialog.close(), 500);
+    } catch (error) {
+      console.error(error);
+      setMessage(`Falha de comunicação com o servidor: ${error.message || error}`, "error");
+    } finally {
+      button.disabled = false; button.textContent = "Salvar agendamento";
+    }
+    return;
+  }
   if (!$("#outroTipo").checked && !$("#xmlFiles").files.length) { saveCurrentNote(); const incomplete = notes.findIndex(item => !item.numero_nota.trim()); if (incomplete >= 0) { currentNote = incomplete; renderWizard(); setMessage(`Preencha a nota ${incomplete + 1} antes de salvar.`, "error"); return; } }
   renderWizard();
   const button = form.querySelector('button[type="submit"]'); button.disabled = true; button.textContent = "Salvando...";
@@ -215,7 +268,7 @@ async function submitForm(event) {
       if (data.requer_tratativa_oc) { formDialog.close(); await loadCollections(); document.querySelector(".collection-panel").scrollIntoView({behavior:"smooth"}); }
       return;
     }
-    setMessage(data.mensagem, "success"); calendar.refetchEvents(); await loadIndicators($("#dataAgendada").value);
+    setMessage(data.mensagem, "success"); calendar.refetchEvents(); await Promise.all([loadIndicators($("#dataAgendada").value), loadCollections()]);
     processedSupplierCnpjs = Array.isArray(data.cnpjs_processados) ? data.cnpjs_processados : processedSupplierCnpjs;
     $("#processedSupplierCnpjs").value = JSON.stringify(processedSupplierCnpjs);
     if (data.ha_fornecedores_pendentes && data.fornecedores_pendentes.length) {
@@ -254,16 +307,25 @@ async function openSupplierProfile(id) {
 
 
 async function loadCollections() {
-  const response = await fetch("/api/tratativas-oc");
+  const includeClosed = $("#showClosedTreatments")?.checked ? "?incluir_encerradas=1" : "";
+  const response = await fetch(`/api/tratativas-oc${includeClosed}`);
   if (!response.ok) return;
   const items = await response.json();
+  treatmentCache = items;
   const pending = items.filter(item => item.status === "pendente");
   const treated = items.filter(item => item.status === "tratado");
-  $("#collectionKpis").innerHTML = `<span><strong>${pending.length}</strong> aguardando tratativa</span><span><strong>${treated.length}</strong> liberadas</span>`;
+  const scheduled = items.filter(item => item.status === "agendado");
+  const closed = items.filter(item => ["recusado", "excluido"].includes(item.status));
+  $("#collectionKpis").innerHTML = `<span><strong>${pending.length}</strong> aguardando tratativa</span><span><strong>${treated.length}</strong> liberadas</span><span><strong>${scheduled.length}</strong> agendadas</span><span><strong>${closed.length}</strong> encerradas</span>`;
   $("#collectionList").innerHTML = items.length ? items.map(item => `
     <div class="collection-row treatment-${item.status}" draggable="${item.status === "tratado"}" data-id="${item.id}" data-cnpj="${item.fornecedor_cnpj}">
-      <div><strong>${escapeHtml(item.fornecedor)}</strong><span>NF ${escapeHtml(item.numero_nota)} · ${item.volumes} volume(s) · ${escapeHtml(item.status)}</span>${item.solucao_tipo ? `<small>Solução: ${escapeHtml(item.solucao_tipo)} · ${escapeHtml(item.solucao_detalhe || "")}</small>` : ""}</div>
-      ${item.status === "pendente" ? `<div class="treatment-fields"><select class="solution-type"><option value="">Solução</option><option value="carta_correcao">Carta de Correção</option><option value="ordem_compra">Ordem de Compra</option></select><input class="solution-detail" placeholder="Informe a solução"><input class="solution-owner" placeholder="Responsável"><button type="button" class="btn btn-soft treat-action" data-id="${item.id}">Tratar e liberar</button></div>` : '<span class="drag-hint">Arraste para uma data ou clique em Agendar</span><button type="button" class="btn btn-primary schedule-treatment" data-cnpj="'+item.fornecedor_cnpj+'">Agendar</button>'}
+      <div class="treatment-info"><strong>${escapeHtml(item.fornecedor)}</strong><span>NF ${escapeHtml(item.numero_nota)} · ${item.volumes} volume(s) · ${escapeHtml(item.status)}</span><div class="treatment-documents">${item.xml_arquivos?.length ? item.xml_arquivos.map(file => `<a class="file-link xml-badge" href="/uploads/${filePath(file.path)}" target="_blank" rel="noopener">XML · ${escapeHtml(file.nome)}</a>`).join("") : '<span class="missing-file">XML ainda não persistido. Refaça somente a pré-análise uma vez.</span>'}</div>${item.solucao_tipo ? `<small>Solução: ${escapeHtml(item.solucao_tipo)} · ${escapeHtml(item.solucao_detalhe || "")}</small>` : ""}${item.motivo_encerramento ? `<small>Encerramento: ${escapeHtml(item.motivo_encerramento)} · ${escapeHtml(item.encerrado_por || "")}</small>` : ""}</div>
+      ${item.status === "pendente" ? `
+        <div class="treatment-fields"><select class="solution-type"><option value="">Solução</option><option value="carta_correcao">Carta de Correção</option><option value="ordem_compra">Ordem de Compra</option></select><input class="solution-detail" placeholder="Informe a solução"><input class="solution-owner" placeholder="Responsável"><button type="button" class="btn btn-soft treat-action" data-id="${item.id}">Tratar e liberar</button></div>
+        <div class="closure-actions"><button type="button" class="btn btn-reject close-treatment" data-id="${item.id}" data-action="recusar">Recusar</button><button type="button" class="btn btn-danger close-treatment" data-id="${item.id}" data-action="excluir">Excluir da fila</button></div>`
+        : item.status === "tratado" ? `<span class="drag-hint">Arraste para uma data ou clique em Agendar</span><button type="button" class="btn btn-primary schedule-treatment" data-cnpj="${item.fornecedor_cnpj}">Agendar</button><div class="closure-actions"><button type="button" class="btn btn-reject close-treatment" data-id="${item.id}" data-action="recusar">Recusar</button><button type="button" class="btn btn-danger close-treatment" data-id="${item.id}" data-action="excluir">Excluir da fila</button></div>`
+        : ["recusado","excluido"].includes(item.status) ? `<button type="button" class="btn btn-light reopen-treatment" data-id="${item.id}">Reabrir</button>`
+        : '<span class="status-done">Processo concluído</span>'}
     </div>`).join("") : '<p class="empty">Nenhuma nota sem OC.</p>';
 
   document.querySelectorAll(".treat-action").forEach(button => button.onclick = async () => {
@@ -272,14 +334,28 @@ async function loadCollections() {
     const result = await fetch(`/api/tratativas-oc/${button.dataset.id}`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     const data = await result.json(); alert(data.mensagem); if (result.ok) loadCollections();
   });
-  document.querySelectorAll(".schedule-treatment").forEach(button => button.onclick = () => {
-    const group = pendingSupplierGroups.find(item => item.cnpj === button.dataset.cnpj);
-    if (!group) { alert("Selecione novamente os XMLs deste fornecedor para agendar."); return; }
-    openNew(selectedCalendarDate); chooseSupplierGroup(group); formDialog.showModal();
+  document.querySelectorAll(".close-treatment").forEach(button => button.onclick = async () => {
+    const action = button.dataset.action;
+    const reason = prompt(action === "recusar" ? "Motivo da recusa:" : "Motivo da exclusão da fila:", "");
+    if (!reason) return;
+    const responsible = prompt("Responsável pelo encerramento:", "");
+    if (!responsible) return;
+    if (!confirm(action === "recusar" ? "Confirmar recusa desta nota?" : "Remover esta nota da fila? O histórico será preservado.")) return;
+    const result = await fetch(`/api/tratativas-oc/${button.dataset.id}/encerrar`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({acao:action,motivo:reason,responsavel:responsible})});
+    const data = await result.json(); alert(data.mensagem); if (result.ok) loadCollections();
   });
-
-  if (window.FullCalendar && FullCalendar.Draggable) {
-    new FullCalendar.Draggable($("#collectionList"), {itemSelector: '.collection-row[draggable="true"]', eventData: element => ({title: `NF liberada · ${element.dataset.cnpj}`, duration: "01:00"})});
+  document.querySelectorAll(".reopen-treatment").forEach(button => button.onclick = async () => {
+    const responsible = prompt("Responsável pela reabertura:", ""); if (!responsible) return;
+    const result = await fetch(`/api/tratativas-oc/${button.dataset.id}/reabrir`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({responsavel:responsible})});
+    const data = await result.json(); alert(data.mensagem); if (result.ok) loadCollections();
+  });
+  document.querySelectorAll(".schedule-treatment").forEach(button => button.onclick = () => {
+    const item = treatmentCache.find(entry => String(entry.id) === String(button.closest(".collection-row").dataset.id));
+    if (!item) { alert("Tratativa não encontrada."); return; }
+    openTreatedScheduling(item, selectedCalendarDate);
+  });
+  if (window.FullCalendar && FullCalendar.Draggable && $("#collectionList")) {
+    new FullCalendar.Draggable($("#collectionList"), {itemSelector: '.collection-row[draggable="true"]', eventData: element => ({title: `NF liberada · ${element.dataset.cnpj}`, duration: "01:00", extendedProps: {treatmentId: element.dataset.id}})});
   }
 }
 
@@ -289,6 +365,7 @@ $("#nextNote").onclick = () => { if (!saveCurrentNote(true)) return; hideMessage
 $("#previousNote").onclick = () => { saveCurrentNote(); if (currentNote > 0) currentNote -= 1; renderWizard(); };
 $("#horarioInicio").onchange = updateFixedEnd;
 $("#refreshCollections").onclick = loadCollections;
+$("#showClosedTreatments").onchange = loadCollections;
 $("#outroTipo").onchange = toggleType; $("#dataAgendada").onchange = checkSuggestion;
 $("#xmlFiles").onchange = previewXmls; $("#ocFiles").onchange = event => $("#ocCount").textContent = `${event.target.files.length} arquivo(s) selecionado(s)`;
 form.onsubmit = submitForm;
@@ -320,10 +397,11 @@ document.addEventListener("DOMContentLoaded", () => {
     drop: info => {
       info.draggedEl.remove();
       selectedCalendarDate = info.dateStr.slice(0,10);
-      const cnpj = info.draggedEl.dataset.cnpj;
-      const group = pendingSupplierGroups.find(item => item.cnpj === cnpj);
-      if (!group) { alert("Selecione novamente os XMLs deste fornecedor para concluir o agendamento."); return; }
-      openNew(selectedCalendarDate); chooseSupplierGroup(group); formDialog.showModal();
+      const treatmentId = info.draggedEl.dataset.id;
+      const item = treatmentCache.find(entry => String(entry.id) === String(treatmentId));
+      if (!item) { alert("Tratativa não encontrada. Atualize o painel."); return; }
+      const droppedTime = info.date.getHours() >= 7 && info.date.getHours() < 19 ? `${String(info.date.getHours()).padStart(2,"0")}:00` : "";
+      openTreatedScheduling(item, selectedCalendarDate, droppedTime);
     },
     eventDrop: async info => {
       const start = info.event.start;
@@ -339,7 +417,14 @@ document.addEventListener("DOMContentLoaded", () => {
       const response = await fetch(`/api/agendamentos/${info.event.id}/reagendar`, { method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
       const result = await response.json(); if (!response.ok) { info.revert(); alert(result.mensagem); }
     },
-    dateClick: info => { selectedCalendarDate = info.dateStr; loadOccupancy(selectedCalendarDate); document.querySelectorAll(".fc-daygrid-day").forEach(el => el.classList.remove("selected-day")); info.dayEl.classList.add("selected-day"); }, eventClick: info => showDetail(info.event),
+    dateClick: async info => {
+      selectedCalendarDate = info.dateStr;
+      document.querySelectorAll(".fc-daygrid-day").forEach(element => element.classList.remove("selected-day"));
+      info.dayEl.classList.add("selected-day");
+      await loadOccupancy(selectedCalendarDate);
+      openNew(selectedCalendarDate);
+      setMessage("Data selecionada. Escolha um dos horários fixos disponíveis no painel ou no campo Horário fixo.", "success");
+    }, eventClick: info => showDetail(info.event),
     datesSet: info => loadIndicators(info.view.currentStart.toISOString().slice(0, 10))
   });
   calendar.render(); loadCollections(); loadOccupancy(selectedCalendarDate);
