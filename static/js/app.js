@@ -77,11 +77,6 @@ function resizeNotes() {
   if (notes.length > quantity) notes = notes.slice(0, quantity);
   currentNote = Math.min(currentNote, quantity - 1);
   renderWizard();
-  const today = new Date();
-  const end = today.toISOString().slice(0,10);
-  const start = new Date(today); start.setDate(today.getDate() - 6);
-  $("#dashboardStart").value = start.toISOString().slice(0,10);
-  $("#dashboardEnd").value = end;
   checkSuggestion();
 }
 

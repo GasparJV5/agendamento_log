@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe xmlns="http://www.portalfiscal.inf.br/nfe">
+    <infNFe Id="NFe35261244555666000199550010000208921000020892" versao="4.00">
+      <ide>
+        <cUF>35</cUF>
+        <natOp>VENDA DE MERCADORIA</natOp>
+        <mod>55</mod>
+        <serie>1</serie>
+        <nNF>20892</nNF>
+        <dhEmi>2026-12-10T10:30:00-03:00</dhEmi>
+        <tpNF>1</tpNF>
+      </ide>
+      <emit>
+        <CNPJ>44555666000199</CNPJ>
+        <xNome>SUPRIMENTOS ATLANTICO DEMO S.A.</xNome>
+        <xFant>ATLANTICO DISTRIBUICAO</xFant>
+      </emit>
+      <dest>
+        <CNPJ>99888777000166</CNPJ>
+        <xNome>CENTRO DE DISTRIBUICAO MODELO LTDA</xNome>
+      </dest>
+      <det nItem="1">
+        <prod>
+          <cProd>DEMO-002</cProd>
+          <xProd>FILME STRETCH LOGISTICO 500MM</xProd>
+          <uCom>UN</uCom>
+          <qCom>9.0000</qCom>
+          <vUnCom>62.00</vUnCom>
+          <vProd>558.00</vProd>
+        </prod>
+      </det>
+      <transp>
+        <modFrete>0</modFrete>
+        <vol>
+          <qVol>9</qVol>
+          <esp>VOLUMES</esp>
+        </vol>
+      </transp>
+      <infAdic>
+        <infCpl>Remessa ficticia de demonstracao sem referencia de ordem de compra.</infCpl>
+      </infAdic>
+    </infNFe>
+  </NFe>
+</nfeProc>

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe xmlns="http://www.portalfiscal.inf.br/nfe">
+    <infNFe Id="NFe35261211222333000181550010000104511000010451" versao="4.00">
+      <ide>
+        <cUF>35</cUF>
+        <natOp>VENDA DE MERCADORIA</natOp>
+        <mod>55</mod>
+        <serie>1</serie>
+        <nNF>10451</nNF>
+        <dhEmi>2026-12-10T09:00:00-03:00</dhEmi>
+        <tpNF>1</tpNF>
+      </ide>
+      <emit>
+        <CNPJ>11222333000181</CNPJ>
+        <xNome>DISTRIBUIDORA HORIZONTE DEMO LTDA</xNome>
+        <xFant>HORIZONTE LOG</xFant>
+      </emit>
+      <dest>
+        <CNPJ>99888777000166</CNPJ>
+        <xNome>CENTRO DE DISTRIBUICAO MODELO LTDA</xNome>
+      </dest>
+      <det nItem="1">
+        <prod>
+          <cProd>DEMO-001</cProd>
+          <xProd>CAIXA ORGANIZADORA INDUSTRIAL 50L</xProd>
+          <uCom>UN</uCom>
+          <qCom>18.0000</qCom>
+          <vUnCom>45.00</vUnCom>
+          <vProd>810.00</vProd>
+          <xPed>OC-2026-0412</xPed>
+          <nItemPed>1</nItemPed>
+        </prod>
+      </det>
+      <transp>
+        <modFrete>0</modFrete>
+        <vol>
+          <qVol>18</qVol>
+          <esp>CAIXAS</esp>
+        </vol>
+      </transp>
+      <infAdic>
+        <infCpl>Entrega programada conforme Ordem de Compra OC-2026-0412 (dados ficticios para demonstracao).</infCpl>
+      </infAdic>
+    </infNFe>
+  </NFe>
+</nfeProc>

@@ -5,9 +5,11 @@ import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,8 +19,8 @@ from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE = BASE_DIR / "database.db"
-UPLOAD_FOLDER = BASE_DIR / "uploads"
+DATABASE = Path(os.environ.get("DATABASE_PATH") or (BASE_DIR / "database.db"))
+UPLOAD_FOLDER = Path(os.environ.get("UPLOAD_FOLDER") or (BASE_DIR / "uploads"))
 
 ALLOWED_XML = {"xml"}
 ALLOWED_OC = {"pdf", "xml", "xlsx", "xls", "doc", "docx"}
@@ -42,17 +44,22 @@ app = Flask(__name__)
 app.config.update(
     UPLOAD_FOLDER=str(UPLOAD_FOLDER),
     MAX_CONTENT_LENGTH=32 * 1024 * 1024,
-    SECRET_KEY=os.environ.get("SECRET_KEY", "troque-esta-chave-em-producao"),
+    SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
 )
 
-UPLOAD_FOLDER.mkdir(exist_ok=True)
+UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
 
 
-def get_db() -> sqlite3.Connection:
+@contextmanager
+def get_db():
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def add_column_if_missing(
@@ -828,6 +835,13 @@ def serialize_row(row: sqlite3.Row) -> dict[str, Any]:
         "criado_em": row["criado_em"],
         "atualizado_em": row["atualizado_em"],
     }
+
+
+@app.get("/health")
+def health():
+    with get_db() as conn:
+        conn.execute("SELECT 1").fetchone()
+    return jsonify({"status": "ok", "service": "agendamento_log"})
 
 
 @app.get("/")
@@ -1993,30 +2007,64 @@ def report_ranking_csv():
 
 @app.get("/relatorio.agendamentos.csv")
 def report_appointments_period_csv():
-    period = request.args.get("periodo", "mes")
-    reference = parse_date(request.args.get("data", date.today().isoformat()))
-    if period == "dia": start, end = reference, reference + timedelta(days=1)
-    elif period == "semana": start, last = week_bounds(reference); end = last + timedelta(days=1)
-    else: start, end = month_bounds(reference)
-    with get_db() as conn:
-        rows = conn.execute("""
+    inicio = request.args.get("inicio", "").strip()
+    fim = request.args.get("fim", "").strip()
+    supplier = request.args.get("fornecedor", "").strip()
+    if inicio or fim or supplier:
+        start_date = parse_date(inicio) if inicio else None
+        end_date = parse_date(fim) if fim else None
+        query = """
             SELECT ag.*, nf.numero_nota nf_numero, nf.volumes nf_volumes, nf.ordem_compra
             FROM agendamentos ag LEFT JOIN notas_fiscais nf ON nf.agendamento_id=ag.id
-            WHERE ag.data_agendada>=? AND ag.data_agendada<?
-            ORDER BY ag.data_agendada, ag.horario_inicio, ag.fornecedor
-        """, (start.isoformat(), end.isoformat())).fetchall()
+            WHERE 1=1
+        """
+        params: list[str] = []
+        if start_date:
+            query += " AND ag.data_agendada>=?"
+            params.append(start_date.isoformat())
+        if end_date:
+            query += " AND ag.data_agendada<=?"
+            params.append(end_date.isoformat())
+        if supplier:
+            query += " AND ag.fornecedor LIKE ?"
+            params.append(f"%{supplier}%")
+        query += " ORDER BY ag.data_agendada, ag.horario_inicio, ag.fornecedor"
+        label = f"{inicio or '...'} a {fim or '...'}"
+        with get_db() as conn:
+            rows = conn.execute(query, params).fetchall()
+    else:
+        period = request.args.get("periodo", "mes")
+        reference = parse_date(request.args.get("data", date.today().isoformat()))
+        if period == "dia": start, end = reference, reference + timedelta(days=1)
+        elif period == "semana": start, last = week_bounds(reference); end = last + timedelta(days=1)
+        else: start, end = month_bounds(reference)
+        label = period
+        with get_db() as conn:
+            rows = conn.execute("""
+                SELECT ag.*, nf.numero_nota nf_numero, nf.volumes nf_volumes, nf.ordem_compra
+                FROM agendamentos ag LEFT JOIN notas_fiscais nf ON nf.agendamento_id=ag.id
+                WHERE ag.data_agendada>=? AND ag.data_agendada<?
+                ORDER BY ag.data_agendada, ag.horario_inicio, ag.fornecedor
+            """, (start.isoformat(), end.isoformat())).fetchall()
     output=io.StringIO(); output.write("\ufeff"); writer=csv.writer(output, delimiter=";")
-    writer.writerow(["RELATÓRIO DE AGENDAMENTOS", period]); writer.writerow(["Data", "Hora", "Fornecedor", "CNPJ", "Nota", "Volumes", "OC", "Status"])
+    writer.writerow(["RELATÓRIO DE AGENDAMENTOS", label]); writer.writerow(["Data", "Hora", "Fornecedor", "CNPJ", "Nota", "Volumes", "OC", "Status"])
     for row in rows: writer.writerow([row["data_agendada"],row["horario_inicio"],row["fornecedor"],format_cnpj(row["fornecedor_cnpj"]),row["nf_numero"] or row["numero_nota"],row["nf_volumes"] if row["nf_volumes"] is not None else row["volumes"],row["ordem_compra"] or "SEM OC",row["status"]])
     return Response(output.getvalue(), mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="agendamentos.csv"'})
 
 
 @app.get("/relatorio.cobrancas.csv")
 def report_collections_csv():
-    with get_db() as conn: rows=conn.execute("SELECT * FROM cobrancas_oc ORDER BY identificado_em").fetchall()
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT fornecedor, fornecedor_cnpj, numero_nota, status, responsavel,
+                   criado_em, tratado_em, solucao_tipo, solucao_detalhe,
+                   motivo_encerramento, encerrado_por, encerrado_em
+            FROM tratativas_oc
+            ORDER BY criado_em, id
+        """).fetchall()
     output=io.StringIO(); output.write("\ufeff"); writer=csv.writer(output, delimiter=";")
-    writer.writerow(["PAINEL DE COBRANÇA DE OC"]); writer.writerow(["Fornecedor", "CNPJ", "Nota", "Status", "Responsável", "Identificado em", "Última cobrança", "Resolvido em", "Observação", "Motivo encerramento", "Encerrado por", "Encerrado em"])
-    for row in rows: writer.writerow([row["fornecedor"],format_cnpj(row["fornecedor_cnpj"]),row["numero_nota"],row["status"],row["responsavel"],row["identificado_em"],row["ultima_cobranca_em"],row["resolvido_em"],row["observacao"], "", "", ""])
+    writer.writerow(["PAINEL DE COBRANÇA DE OC"]); writer.writerow(["Fornecedor", "CNPJ", "Nota", "Status", "Responsável", "Identificado em", "Tratado em", "Solução", "Detalhe / Observação", "Motivo encerramento", "Encerrado por", "Encerrado em"])
+    for row in rows: writer.writerow([row["fornecedor"],format_cnpj(row["fornecedor_cnpj"]),row["numero_nota"],row["status"],row["responsavel"] or "",row["criado_em"] or "",row["tratado_em"] or "",row["solucao_tipo"] or "",row["solucao_detalhe"] or "",row["motivo_encerramento"] or "",row["encerrado_por"] or "",row["encerrado_em"] or ""])
     return Response(output.getvalue(), mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="cobrancas_oc.csv"'})
 
 
@@ -2157,6 +2205,11 @@ def report_exceptions_csv():
                     headers={"Content-Disposition": 'attachment; filename="excecoes_recebimento.csv"'})
 
 
+@app.errorhandler(ValueError)
+def invalid_input(error: ValueError):
+    return jsonify({"ok": False, "mensagem": str(error)}), 400
+
+
 @app.errorhandler(413)
 def too_large(_error):
     return jsonify({"ok": False, "mensagem": "O conjunto de arquivos ultrapassa 32 MB."}), 413
@@ -2166,7 +2219,7 @@ init_db()
 
 if __name__ == "__main__":
     app.run(
-        host="127.0.0.1",
+        host=os.environ.get("HOST", "127.0.0.1"),
         port=int(os.environ.get("PORT", "5050")),
         debug=os.environ.get("FLASK_DEBUG") == "1",
     )
